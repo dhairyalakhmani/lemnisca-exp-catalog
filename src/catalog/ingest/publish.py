@@ -1,7 +1,7 @@
 """Implement the operator CLI for inventory, publication, and withdrawal.
 
-Publication currently copies originals to private local storage and exposes
-only reviewed excerpts through the catalog. It does not upload to S3.
+Local publication is synchronous; S3 publication queues a durable job.
+Both expose only operator-reviewed excerpts.
 """
 import argparse
 import hashlib
@@ -11,9 +11,12 @@ from pathlib import Path
 import re
 import tempfile
 
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
-from catalog.db import Base, Evidence, Source, Version, engine
+from catalog.db import Base, Evidence, Source, UploadIntent, Version, engine
 
 LIMIT = 20 * 1024 * 1024
 KEY = re.compile(r'[A-Za-z0-9_.-]{1,128}\Z')
@@ -31,9 +34,10 @@ def read_bounded(path: Path, limit: int) -> bytes:
     return value
 
 
-def publish(session: Session, root: Path, storage: Path, entry: dict) -> str:
+def reviewed_input(root: Path, entry: dict):
+    """Validate the approval manifest and resolve the original without reading it."""
     if entry.get('approved') is not True:
-        return 'skipped: not approved'
+        return None
     source_id, scope, title = (entry[key] for key in ('id', 'scope', 'title'))
     if not KEY.fullmatch(source_id) or not KEY.fullmatch(scope) or not 1 <= len(title) <= 300:
         raise ValueError('invalid source metadata')
@@ -42,7 +46,7 @@ def publish(session: Session, root: Path, storage: Path, entry: dict) -> str:
     if relative.is_absolute() or not original.is_relative_to(root) or not original.is_file():
         raise ValueError('original must be a regular file under the input root')
     if original.suffix.lower() == '.crdownload':
-        return 'skipped: incomplete download'
+        return None
     excerpts = entry['evidence']
     if not isinstance(excerpts, list) or not 1 <= len(excerpts) <= 1000:
         raise ValueError('expected 1–1000 approved excerpts')
@@ -52,15 +56,40 @@ def publish(session: Session, root: Path, storage: Path, entry: dict) -> str:
         if not 1 <= len(locator) <= 300 or locator in locators or not 1 <= len(text.strip()) <= 4000:
             raise ValueError('invalid or duplicate evidence')
         locators.add(locator)
-    data = read_bounded(original, LIMIT)
-    object_key = digest(data)
-    canonical = json.dumps([source_id, scope, object_key, title, excerpts], sort_keys=True).encode()
-    version_id = digest(canonical)
-    source = session.get(Source, source_id)
-    if source and source.scope != scope:
+    return {'id': source_id, 'scope': scope, 'title': title, 'evidence': excerpts}, original
+
+
+def prepare(root: Path, entry: dict):
+    reviewed = reviewed_input(root, entry)
+    if reviewed is None:
+        return None
+    approval, original = reviewed
+    return approval, read_bounded(original, LIMIT)
+
+
+def lock_source(session: Session, source_id: str, scope: str | None = None):
+    if scope is not None:
+        insert = pg_insert if session.bind.dialect.name == 'postgresql' else sqlite_insert
+        session.execute(insert(Source).values(id=source_id, scope=scope).on_conflict_do_nothing())
+    source = session.scalar(select(Source).where(Source.id == source_id).with_for_update())
+    if source and scope is not None and source.scope != scope:
         raise ValueError('cannot change an existing source scope through import')
-    if source and source.active == version_id:
-        return 'unchanged'
+    return source
+
+
+def clear_intent(session: Session, source_id: str):
+    if intent := session.get(UploadIntent, source_id):
+        session.delete(intent)
+
+
+def publish(session: Session, root: Path, storage: Path, entry: dict) -> str:
+    prepared = prepare(root, entry)
+    if prepared is None:
+        return 'skipped: not approved or incomplete'
+    metadata, data = prepared
+    object_key = digest(data)
+    source = lock_source(session, metadata['id'], metadata['scope'])
+    clear_intent(session, source.id)
     storage.mkdir(parents=True, exist_ok=True)
     destination = storage / object_key
     if not destination.exists():
@@ -71,12 +100,17 @@ def publish(session: Session, root: Path, storage: Path, entry: dict) -> str:
             os.replace(temporary, destination)
         finally:
             temporary.unlink(missing_ok=True)
-    if not source:
-        source = Source(id=source_id, scope=scope)
-        session.add(source)
-        session.flush()
+    return activate(session, source, metadata, object_key, {'backend': 'local'})
+
+
+def activate(session: Session, source: Source, approval: dict, object_key: str, attributes: dict) -> str:
+    excerpts = approval['evidence']
+    version_id = digest(json.dumps([approval, object_key, attributes], sort_keys=True).encode())
+    if source.active == version_id:
+        return 'unchanged'
     if not session.get(Version, version_id):
-        session.add(Version(id=version_id, source_id=source_id, title=title, object_key=object_key, attributes={}))
+        session.add(Version(id=version_id, source_id=source.id, title=approval['title'],
+                            object_key=object_key, attributes=attributes))
         session.flush()
         for excerpt in excerpts:
             evidence_id = digest(f"{version_id}:{excerpt['locator']}".encode())
@@ -94,6 +128,13 @@ def main() -> int:
     importer = actions.add_parser('publish')
     importer.add_argument('root', type=Path)
     importer.add_argument('manifest', type=Path)
+    importer.add_argument('--s3', action='store_true', help='stage approved originals for the S3 worker')
+    runner = actions.add_parser('worker')
+    runner.add_argument('--once', action='store_true')
+    status = actions.add_parser('upload-status')
+    status.add_argument('job_id')
+    retry = actions.add_parser('retry-upload')
+    retry.add_argument('job_id')
     remover = actions.add_parser('withdraw')
     remover.add_argument('source_id')
     args = cli.parse_args()
@@ -106,16 +147,41 @@ def main() -> int:
     if args.action == 'init-db':
         Base.metadata.create_all(db)
         return 0
+    if args.action == 'worker':
+        from catalog.ingest.uploads import worker
+        worker(db, args.once)
+        return 0
+    if args.action == 'upload-status':
+        from catalog.db import UploadJob
+        with Session(db) as session:
+            job = session.get(UploadJob, args.job_id)
+            if job is None:
+                cli.error('unknown job')
+            print(json.dumps({'id': job.id, 'state': job.state, 'attempts': job.attempts, 'error': job.error}))
+        return 0
+    if args.action == 'retry-upload':
+        from catalog.ingest.uploads import retry_failed
+        if not retry_failed(db, args.job_id):
+            cli.error('job is not the current failed upload')
+        return 0
     if args.action == 'withdraw':
         with Session(db) as session, session.begin():
-            source = session.get(Source, args.source_id)
+            source = lock_source(session, args.source_id)
             if source is None:
                 cli.error('unknown source')
+            clear_intent(session, source.id)
             source.active = None
         return 0
-    root, storage = args.root.resolve(strict=True), Path(os.environ['CATALOG_PRIVATE_ROOT']).resolve()
-    if storage.is_relative_to(root) or root.is_relative_to(storage):
-        cli.error('input and private storage roots must be separate')
+    root = args.root.resolve(strict=True)
+    if args.s3:
+        from catalog.ingest.uploads import enqueue
+        bucket = os.environ.get('CATALOG_S3_BUCKET', '')
+        if not re.fullmatch(r'[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]', bucket):
+            cli.error('set CATALOG_S3_BUCKET to the approved bucket name')
+    else:
+        storage = Path(os.environ['CATALOG_PRIVATE_ROOT']).resolve()
+        if storage.is_relative_to(root) or root.is_relative_to(storage):
+            cli.error('input and private storage roots must be separate')
     entries = json.loads(read_bounded(args.manifest, 4 * 1024 * 1024))
     if not isinstance(entries, list):
         cli.error('manifest must be a JSON list')
@@ -123,7 +189,7 @@ def main() -> int:
     for index, entry in enumerate(entries, 1):
         try:
             with Session(db) as session, session.begin():
-                status = publish(session, root, storage, entry)
+                status = enqueue(session, root, entry, bucket) if args.s3 else publish(session, root, storage, entry)
             print(f'{index}: {status}')
         except (TypeError, ValueError, KeyError, OSError, AttributeError) as error:
             failed = True
