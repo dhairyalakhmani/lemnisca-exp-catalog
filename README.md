@@ -36,29 +36,42 @@ Run `catalog-import inventory <folder>` to list files and ZIP members without ex
 |---|---|
 | `src/catalog/db.py` | Defines records, database connection, and the PostgreSQL lexical index. |
 | `src/catalog/ingest/inventory.py` | Lists files and ZIP members without extracting or publishing them. |
-| `src/catalog/ingest/publish.py` | Implements the operator CLI and reviewed publication to the local prototype store. |
+| `src/catalog/ingest/publish.py` | Implements the operator CLI, manifest validation, and activation of reviewed evidence. |
+| `src/catalog/ingest/uploads.py` | Queues originals, verifies S3 uploads, and recovers interrupted jobs. |
 | `src/catalog/api.py` | Enforces access scopes and serves approved search results and citations. |
 | `src/catalog/ui.py` | Provides the small browser client for those same API routes. |
 | `tests/test_catalog.py` | Tests publication, access scopes, and withdrawal. |
 | `tests/test_inventory.py` | Tests archive discovery and rejection of unsafe paths. |
+| `tests/test_uploads.py` | Tests S3 recovery, retry and verification using a fake S3 client. |
 | `examples/approved.json` | Synthetic publication manifest; JSON does not support comments. |
 | `examples/incoming/log.txt` | Synthetic original supplied to the demo importer. |
 | `pyproject.toml` | Declares packaging, dependencies, CLI entry point, and test settings. |
 | `.gitignore` | Excludes generated outputs, private local objects, and local settings. |
 
-## Proposed S3 pipeline (not implemented)
+## Where evidence comes from today
 
-The prototype writes a temporary local file and uses `os.replace` before committing the database publication. A crash between those actions can leave an unreferenced file. It does not upload to S3 or provide durable background recovery.
+`examples/approved.json` contains a human-written `evidence` list with text and locators. `examples/incoming/log.txt` is the original. The importer reads the original as bytes for storage and checksumming; it neither extracts the excerpt from that file nor verifies the locator. The operator is responsible for checking both against the exact original before approving the manifest. `activate()` in `src/catalog/ingest/publish.py` writes the manifest excerpts to the evidence table and associates them with the source version. Search reads those rows, not the original object. Archive inventory does not extract evidence either. Format-specific parsers that propose excerpts and locators for approval are a separate milestone.
 
-1. **Stage and persist the job.** An operator approves a manifest. Persist its immutable source ID, expected digest, length, approval and idempotency key in PostgreSQL. A worker claims the job with an expiring lease. Until an object is verified in S3, retries require a retained input on a durable, backed-up staging volume; never acknowledge a workstation-only file as durably stored.
-2. **Upload and verify.** Stream the original to a private S3 key derived from the approval scope and SHA-256 digest. Use a conditional create to prevent replacing an existing object, including on multipart completion. Supply an S3-supported checksum and check the stored length and checksum before accepting the upload. Do not interpret an ETag as a checksum. For multipart uploads distinguish composite checksums from full-object checksums; use a supported full-object checksum or verify by streaming the object and comparing the original SHA-256. Use retries with backoff and configure cleanup for incomplete multipart uploads.
-3. **Publish only after verification.** Record the bucket, key, exact S3 version ID, digest, verified status, and approved evidence in PostgreSQL. Switch the active source version in a single database transaction after all checks pass. Keep the old approved version active until that commit. Use a per-source revision guard so a delayed retry cannot replace a newer publication or undo a withdrawal.
-4. **Reconcile across crashes.** S3 and PostgreSQL do not share a transaction. If the upload succeeded but the worker died before recording it, the retry verifies and adopts the same object instead of uploading a second copy. If publication committed but the worker lost the response, the same job reports success. Reconcile unreferenced objects with a grace period and an active-job check; never apply blind expiry to published originals.
-5. **Protect and recover.** Use block public access, encryption with company-approved keys, versioning, short-lived worker credentials, and separate writer and reader roles. Expose only approved excerpts or previews by default, not whole originals. Back up PostgreSQL with point-in-time recovery and test restoring catalog references against the exact S3 object versions. Use separate backup or replication where required by the recovery policy.
+## S3 upload worker
 
-Before deployment, test worker termination mid-upload, after S3 verification and before catalog commit, and after commit; also test retries, checksum mismatches, expired leases, concurrent revisions, and restore. No failed or partial upload should ever become visible in search.
+Use the local commands above for an offline demo. For S3, set `CATALOG_DATABASE_URL` to durable PostgreSQL, `CATALOG_S3_BUCKET` to a company-approved, private, versioning-enabled bucket, and `CATALOG_STAGING_ROOT` to the existing private staging directory. `init-db` adds queue tables to a database from the committed local prototype; it does not migrate a database that already ran the experimental single-PUT queue. For that experimental schema, drain jobs before switching and use a fresh database for the new worker unless the queue tables have been migrated. The worker needs `s3:PutObject` for multipart writes, `s3:ListMultipartUploadParts` to resume, and `s3:GetObject` and `s3:GetObjectVersion` for verification under `originals/`. It also needs `s3:ListBucket` so S3 returns 404 rather than 403 for a missing key. Use short-lived AWS credentials, bucket default encryption, and Block Public Access. If you use SSE-KMS, grant the worker the required KMS permissions. Do not grant object deletion to the worker. The query API needs no AWS credentials.
 
-Not yet implemented: extraction from archives, format-specific extraction, review queue, S3 adapter, managed schema migrations, semantic search, validated observation queries, persistent chat, model synthesis, opt-in deep search, and production identity integration.
+```powershell
+.venv\Scripts\catalog-import init-db
+.venv\Scripts\catalog-import publish --s3 examples\incoming examples\approved.json
+.venv\Scripts\catalog-import worker
+# In another terminal with the same database configuration:
+.venv\Scripts\catalog-import upload-status JOB_ID
+# After addressing the cause of a terminal failure:
+.venv\Scripts\catalog-import retry-upload JOB_ID
+```
+
+- **Durable staging:** Set `CATALOG_STAGING_ROOT` to an existing private, durable directory shared by the operator and all workers. The original is streamed, hashed, and synced there before the queue commit; PostgreSQL stores metadata only. Preserve the staging volume across process and host replacement. This S3 path has no 20 MiB cutoff. It accepts non-empty files up to a conservative 5 TiB application ceiling; set `CATALOG_MAX_UPLOAD_BYTES` to a lower policy limit and enforce volume quotas separately. The unchanged offline demo still has its local limit.
+- **Unified multipart:** The worker uses the same workflow for every file, including one-part files. PostgreSQL records the upload ID; S3's paginated part list reconciles accepted parts by length and SHA-256. Retries reread the spool but only transmit missing or mismatched parts. A temporary file holds at most one part per worker. Conditional completion prevents replacing an existing object, and the worker streams back the exact S3 version to verify the original length and full SHA-256 before publication. That verification makes one additional full-object read.
+- **Recovery and visibility:** A worker claims an expiring lease. Transient failures retry with backoff and jitter; abandoned leases can be reclaimed. Only the latest source intent and current lease can activate evidence. The catalog update and job completion commit together; a failed upload leaves the prior active revision intact. Run the worker under a process supervisor. No raw-file serving is enabled.
+- **Operational limits:** Configure S3 `AbortIncompleteMultipartUpload` lifecycle cleanup with a window longer than your retry and recovery window. A crash between S3 initiating an upload and the job saving its ID can leave an incomplete upload for this rule to clean up. A crash can also leave a staging file or a completed but unreferenced object; reconcile these separately with a grace period and an active-job check. Failed jobs retain their staging files for retry. Do not expire published versions blindly. Test live AWS IAM/KMS, PostgreSQL concurrency, and restore of exact S3 references before using real data.
+
+Also not implemented: format-specific extraction, review queue, managed schema migrations, semantic search, validated observation queries, persistent chat, model synthesis, opt-in deep search, and production identity integration.
 
 ```powershell
 .venv\Scripts\python -m pytest -q
