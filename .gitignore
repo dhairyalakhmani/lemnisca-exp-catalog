@@ -1,0 +1,11 @@
+# Keep local environments, generated Python files, credentials, and demo data out of Git.
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.env
+.env.*
+.local/
+*.sqlite
+*.sqlite3
+*.db

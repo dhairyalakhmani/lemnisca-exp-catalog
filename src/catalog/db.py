@@ -1,0 +1,46 @@
+"""Define the source, version, and evidence tables and the PostgreSQL search index."""
+
+from sqlalchemy import ForeignKey, String, Text, JSON, UniqueConstraint, Index, create_engine, func, text
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+import os
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Source(Base):
+    __tablename__ = 'sources'
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    scope: Mapped[str] = mapped_column(String(128), index=True)
+    active: Mapped[str | None] = mapped_column(String(64))
+
+
+class Version(Base):
+    __tablename__ = 'source_versions'
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    source_id: Mapped[str] = mapped_column(ForeignKey('sources.id'), index=True)
+    title: Mapped[str] = mapped_column(String(300))
+    object_key: Mapped[str] = mapped_column(String(128))
+    attributes: Mapped[dict] = mapped_column(JSON().with_variant(JSONB(), 'postgresql'))
+
+
+class Evidence(Base):
+    __tablename__ = 'evidence'
+    __table_args__ = (UniqueConstraint('version_id', 'locator'),)
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    version_id: Mapped[str] = mapped_column(ForeignKey('source_versions.id'), index=True)
+    locator: Mapped[str] = mapped_column(String(300))
+    text: Mapped[str] = mapped_column(Text)
+
+
+def evidence_vector():
+    return func.to_tsvector(text("'simple'::regconfig"), Evidence.text)
+
+
+Index('ix_evidence_fts', evidence_vector(), postgresql_using='gin').ddl_if(dialect='postgresql')
+
+
+def engine():
+    return create_engine(os.environ['CATALOG_DATABASE_URL'], pool_pre_ping=True)
