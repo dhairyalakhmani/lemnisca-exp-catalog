@@ -127,7 +127,7 @@ $env:CATALOG_SEMANTIC_SOURCES = '["DEMO-01"]'
 .venv\Scripts\catalog-import index-semantic --batch-size 32
 ```
 
-Repeat `index-semantic` until it reports zero, and run it again after publication to pick up new excerpts. Use a new revision identifier when model weights or configuration change and backfill before switching the API. Unindexed eligible excerpts can still match by keyword. SQLite and deployments without an embedding model keep the original keyword path. If vector retrieval fails at runtime, the API reports `cited_search` rather than `hybrid_search`. Benchmark recall and the cosine cutoff on approved queries before enabling in production; approximate search with selective permission filters can miss relevant results.
+Repeat `index-semantic` until it reports zero, and run it again after publication to pick up new excerpts. Use a new revision identifier when model weights or configuration change and backfill before switching the API. Unindexed eligible excerpts can still match by keyword. SQLite and deployments without an embedding model keep the original keyword path. If vector retrieval fails at runtime, the API reports `cited_search` rather than `hybrid_search`. Set `CATALOG_MIN_SEMANTIC_SIMILARITY` to a calibrated cosine similarity in `(0, 1]` (default `0.35`) before starting the API. Both regular and deep vector search apply it before rank fusion. Benchmark recall and the cutoff on approved queries before enabling in production; approximate search with selective permission filters can miss relevant results.
 
 ## Search retry and opt-in deep search
 

@@ -1,6 +1,8 @@
 """Test hybrid ranking, failover, and active-evidence boundaries without model weights."""
 from types import SimpleNamespace
 
+import pytest
+
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
 from sqlalchemy.schema import CreateIndex, CreateTable
@@ -11,6 +13,13 @@ from catalog import semantic
 from catalog.api import create_app
 from catalog.db import Base, Evidence, Source, Version
 from catalog.ingest.publish import publish
+
+
+@pytest.mark.parametrize('raw', ['nan', 'inf', '0', '-0.1', '1.1', 'invalid'])
+def test_reject_invalid_cutoff(monkeypatch, raw):
+    monkeypatch.setenv('CATALOG_MIN_SEMANTIC_SIMILARITY', raw)
+    with pytest.raises(ValueError):
+        semantic.similarity_cutoff()
 
 
 def test_fusion_and_pgvector_statement():

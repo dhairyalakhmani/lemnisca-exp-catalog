@@ -79,10 +79,11 @@ ALIASES = {
 
 
 def create_app(database=None, credentials=None):
-    from catalog.semantic import configuration, fuse, semantic_candidates
+    from catalog.semantic import configuration, fuse, semantic_candidates, similarity_cutoff
 
     db = database if database is not None else engine()
     encoder, semantic_sources = configuration(db)
+    min_similarity = similarity_cutoff() if encoder is not None else None
     keys = credentials if credentials is not None else json.loads(os.environ['CATALOG_ACCESS_KEYS'])
     if not isinstance(keys, dict) or not keys or any(
         not isinstance(key, str) or len(key) < 24 or not isinstance(scopes, list)
@@ -176,7 +177,7 @@ def create_app(database=None, credentials=None):
                 try:
                     vector, = encoder.encode([query])
                     semantic = session.scalars(semantic_candidates(
-                        base, vector, encoder.revision, semantic_sources, depth)).all()
+                        base, vector, encoder.revision, semantic_sources, depth, min_similarity)).all()
                     mode = 'hybrid_search'
                 except (DBAPIError, ValueError, OSError, RuntimeError):
                     session.rollback()
@@ -232,7 +233,7 @@ def create_app(database=None, credentials=None):
                     if remaining():
                         with session.begin_nested():
                             semantic = session.scalars(semantic_candidates(
-                                base, vector, encoder.revision, semantic_sources, depth + 1)).all()
+                                base, vector, encoder.revision, semantic_sources, depth + 1, min_similarity)).all()
                     else:
                         vector_unavailable = True
                 except (DBAPIError, ValueError, OSError, RuntimeError):

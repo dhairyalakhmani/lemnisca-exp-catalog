@@ -86,10 +86,18 @@ def index_batch(db, encoder, sources, limit):
     return len(rows)
 
 
-def semantic_candidates(visible, query_vector, revision, sources, limit):
+def similarity_cutoff():
+    """Read a cosine-similarity minimum, not a cosine-distance maximum."""
+    cutoff = float(os.getenv('CATALOG_MIN_SEMANTIC_SIMILARITY', '0.35'))
+    if not 0 < cutoff <= 1:
+        raise ValueError('CATALOG_MIN_SEMANTIC_SIMILARITY must be in (0, 1]')
+    return cutoff
+
+
+def semantic_candidates(visible, query_vector, revision, sources, limit, min_similarity=0.35):
     distance = EvidenceEmbedding.embedding.cosine_distance(query_vector)
     return (visible.join(EvidenceEmbedding, EvidenceEmbedding.evidence_id == Evidence.id)
-            .where(EvidenceEmbedding.revision == revision, Source.id.in_(sources), distance <= 0.65)
+            .where(EvidenceEmbedding.revision == revision, Source.id.in_(sources), distance <= 1 - min_similarity)
             .with_only_columns(Evidence.id).order_by(distance).limit(limit))
 
 
