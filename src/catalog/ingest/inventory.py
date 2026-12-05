@@ -42,12 +42,12 @@ def classification(suffix: str) -> str:
     if suffix == '.crdownload':
         return 'incomplete'
     if suffix in SUPPORTED_TYPES:
-        return 'needs_review'
+        return 'recognized_format'
     return 'unparsed'
 
 
 def inventory(root: Path):
-    """Yield metadata only; needs_review does not imply extraction support."""
+    """Yield metadata only; recognized_format does not imply extraction support."""
     if not root.is_dir() or reparse(root):
         raise ValueError('inventory root must be a regular directory')
     errors = []

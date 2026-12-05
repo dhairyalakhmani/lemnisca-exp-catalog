@@ -14,7 +14,7 @@ def test_archive_inventory_is_metadata_only(tmp_path):
         archive.writestr('../outside.txt', b'never extracted')
     (tmp_path / 'unfinished.crdownload').touch()
     rows = {row['path']: row for row in inventory(tmp_path)}
-    assert [r['status'] for r in rows['bundle.zip']['members']] == ['needs_review', 'needs_review']
+    assert [r['status'] for r in rows['bundle.zip']['members']] == ['recognized_format', 'recognized_format']
     assert rows['unsafe.zip']['status'] == 'failed'
     assert rows['unfinished.crdownload']['status'] == 'incomplete'
     assert sorted(p.name for p in tmp_path.iterdir()) == ['bundle.zip', 'unfinished.crdownload', 'unsafe.zip']
@@ -32,7 +32,7 @@ def test_nested_inventory_uses_relative_paths_and_leaves_inputs_untouched(tmp_pa
     rows = list(inventory(tmp_path))
     assert [row['path'] for row in rows] == ['reports/week 1/bundle.zip', 'reports/week 1/result.pdf']
     assert rows[0]['members'][0]['path'] == 'nested/status.xlsx'
-    assert rows[1]['status'] == 'needs_review'
+    assert rows[1]['status'] == 'recognized_format'
     assert set(nested.iterdir()) == set(before)
     assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in before} == before
 
@@ -47,6 +47,6 @@ def test_walk_error_is_reported_without_hiding_readable_files(tmp_path, monkeypa
 
     monkeypatch.setattr(Path, 'walk', walk)
     assert list(inventory(tmp_path)) == [
-        {'path': 'visible.txt', 'bytes': 0, 'status': 'needs_review'},
+        {'path': 'visible.txt', 'bytes': 0, 'status': 'recognized_format'},
         {'path': 'blocked', 'status': 'failed', 'reason': 'PermissionError'},
     ]
