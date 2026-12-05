@@ -3,6 +3,16 @@
 
 Greenfield prototype for operator-reviewed evidence. The browser and HTTP API return cited excerpts, not generated answers. No company records are needed for the demo. Do not expose this prototype publicly or point it at unreviewed material.
 
+## Presentation demo
+
+From the repository root, run `.venv\Scripts\python.exe examples\run_demo.py` and open `http://127.0.0.1:8765/`. The launcher prints separate, temporary reader and operator tokens in your terminal. It uses a disposable local database and synthetic maintenance evidence; it does not contact AWS or a hosted model.
+
+1. Enter the reader token and ask `Status of DEMO-01?`, then `And the date?`. Use **Verify citation** to resolve the source excerpt through the API.
+2. Enter the operator token and click **Check access**. Upload a small non-sensitive file with a new source ID, a title, a reviewed excerpt, and its exact locator. Confirm approval and publish.
+3. Switch back to the reader token and search for a distinctive phrase in that excerpt. The new citation comes from the live database. The reader has no upload permission.
+
+The browser uses same-origin `/api/v1` routes, with no embedded server URL or credentials. Set `CATALOG_OPERATOR_UPLOAD_BACKEND=local` with `CATALOG_PRIVATE_ROOT`, or `s3` with the configured bucket, durable staging root and separate upload worker. Browser originals are limited to 4 MiB; the operator CLI remains available for larger files. The operator identity needs the reserved `catalog-operator` permission and at least one data scope. Do not grant that permission to readers. Leave the backend unset to disable browser uploads. The demo is loopback-only and its uploads are discarded when the process exits.
+
 ## Run locally (PowerShell)
 
 ```powershell
@@ -53,7 +63,7 @@ Run `catalog-import inventory <folder>` to recursively list files with root-rela
 
 ## Manual evidence publication
 
-Only operators can publish evidence. Use `catalog-import publish <root> <reviewed-manifest.json>` (add `--s3` to upload and verify the original before publication), or `catalog-import publish-stored <reviewed-manifest.json>` for an eligible registered S3 original. There is no automatic submission or HTTP upload command. An original without published evidence is not searchable in chat. Inventory and optional local drafts do not publish anything.
+Only operators can publish evidence. Use `catalog-import publish <root> <reviewed-manifest.json>` (add `--s3` to upload and verify the original before publication), or `catalog-import publish-stored <reviewed-manifest.json>` for an eligible registered S3 original. There is no automatic submission. When enabled, the operator-only HTTP upload endpoint also requires reviewed evidence. An original without published evidence is not searchable in chat. Inventory and optional local drafts do not publish anything.
 
 ## Where evidence comes from today
 

@@ -1,4 +1,4 @@
-"""Read-only API for approved evidence; no raw-document or upload routes."""
+"""Scoped evidence API and optional reviewed operator uploads."""
 from datetime import date
 import json
 from time import monotonic
@@ -8,7 +8,9 @@ import os
 import re
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from pydantic import ValidationError
+from starlette.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select, text
@@ -18,6 +20,7 @@ from sqlalchemy.orm import Session
 from catalog.answers import MAX_PASSAGES, configuration as answer_configuration, validate_selection
 from catalog.auth import Access, build_authorizer
 from catalog.db import Evidence, RunFact, Source, Version, engine, evidence_vector
+from catalog.operator_upload import MAX_BODY, MAX_ORIGINAL, OPERATOR, OperatorUploads, ReviewedUpload, UploadReply, upload_schema
 from catalog.runs import RUN_ID, lookup_intent
 from catalog.ui import GATEWAY_PAGE, PAGE
 
@@ -105,14 +108,42 @@ def create_app(database=None, credentials=None):
             app.state.deep.close()
 
     app = FastAPI(title='Experiment Catalog', version='0.1.0', lifespan=lifespan)
+    uploads = OperatorUploads(db)
+
+    @app.get('/api/v1/session')
+    def session_info(access: Access = Depends(authorize)):
+        return dict(upload_scopes=uploads.scopes(access), max_upload_bytes=MAX_ORIGINAL)
+
+    @app.post('/api/v1/operator/uploads', response_model=UploadReply, status_code=201,
+              openapi_extra={'requestBody': {'required': True, 'content': {
+                  'application/json': {'schema': upload_schema()}}}})
+    async def operator_upload(request: Request, access: Access = Depends(authorize)):
+        if not uploads.scopes(access):
+            raise HTTPException(403, 'Operator access is required')
+        if request.headers.get('content-type', '').split(';', 1)[0].strip().lower() != 'application/json':
+            raise HTTPException(415, 'Expected application/json')
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > MAX_BODY:
+                raise HTTPException(413, 'Upload request exceeds the size limit')
+            raw.extend(chunk)
+        try:
+            body = ReviewedUpload.model_validate_json(bytes(raw))
+        except ValidationError:
+            raise HTTPException(422, 'Supply a complete, explicitly approved upload with valid excerpts') from None
+        return await run_in_threadpool(uploads.submit, access, body)
+
+    @app.get('/api/v1/operator/uploads/{job_id}', response_model=UploadReply)
+    def operator_upload_status(job_id: str, access: Access = Depends(authorize)):
+        return uploads.status(access, job_id)
 
     def authorized_scopes(access: Access = Depends(authorize)) -> tuple[str, ...]:
-        return access.scopes
+        return tuple(scope for scope in access.scopes if scope != OPERATOR)
 
     def visible(scopes: tuple[str, ...]):
         return (select(Evidence, Version.title, Source.id).join(Version, Evidence.version_id == Version.id)
                 .join(Source, Version.source_id == Source.id)
-                .where(Source.scope.in_(scopes), Source.active == Version.id))
+                .where(Source.scope.in_(scopes), Source.scope != OPERATOR, Source.active == Version.id))
 
     def evidence_record(row) -> Citation:
         item, title, source_id = row
