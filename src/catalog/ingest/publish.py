@@ -177,6 +177,8 @@ def main() -> int:
     importer.add_argument('root', type=Path)
     importer.add_argument('manifest', type=Path)
     importer.add_argument('--s3', action='store_true', help='stage approved originals for the S3 worker')
+    stored = actions.add_parser('publish-stored', help='publish reviewed evidence for a registered S3 original')
+    stored.add_argument('manifest', type=Path)
     runner = actions.add_parser('worker')
     runner.add_argument('--once', action='store_true')
     status = actions.add_parser('upload-status')
@@ -223,6 +225,24 @@ def main() -> int:
         return 0
     if args.action == 'init-db':
         Base.metadata.create_all(db)
+        return 0
+    if args.action == 'publish-stored':
+        import boto3
+        from botocore.exceptions import BotoCoreError, ClientError
+        from catalog.ingest.stored_evidence import publish_stored
+
+        bucket = os.getenv('CATALOG_S3_BUCKET', '')
+        owner = os.getenv('CATALOG_S3_BUCKET_OWNER', '')
+        if not re.fullmatch(r'[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]', bucket) or not re.fullmatch(r'[0-9]{12}', owner):
+            cli.error('configure CATALOG_S3_BUCKET and CATALOG_S3_BUCKET_OWNER')
+        try:
+            entry = json.loads(read_bounded(args.manifest, 4 * 1024 * 1024))
+            if not isinstance(entry, dict):
+                raise ValueError('expected one reviewed entry as a JSON object')
+            outcome = publish_stored(db, boto3.client('s3'), entry, bucket=bucket, owner=owner)
+        except (ValueError, TypeError, KeyError, OSError, ClientError, BotoCoreError) as error:
+            cli.error(f'stored publication failed ({type(error).__name__})')
+        print(outcome)
         return 0
     if args.action == 'worker':
         from catalog.ingest.uploads import worker

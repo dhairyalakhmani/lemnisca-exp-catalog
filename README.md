@@ -92,6 +92,14 @@ The draft command requires no database or AWS access. Keep its output private. R
 
 Supported draft inputs are TXT (line), CSV (logical record), PDF (text layer, page), and XLSX (visible sheet and cell range for cached values). These are bounded excerpts, not exhaustive extraction. The 20 MiB draft input cap is separate from the S3 upload limit. PDF scans, spreadsheet charts/images and formula evaluation, DOCX, JPEG, MP4, HTML, and archive member extraction are not supported by this command. Use only selected, authorized non-sensitive files; do not batch-draft the company archive.
 
+## Publish reviewed excerpts from an existing S3 original
+
+For originals already registered in the catalog, `catalog-import publish-stored <manifest.json>` publishes reviewed, non-sensitive excerpts without re-uploading the original. This is an operator-only path for curated content, not an automatic extractor. Use an existing active revision or a never-published registration; do not use it to restore withdrawn evidence.
+
+Set `CATALOG_DATABASE_URL`, `CATALOG_S3_BUCKET`, and `CATALOG_S3_BUCKET_OWNER` (the 12-digit AWS account ID). The operator needs checksum-enabled `HeadObject` access to the exact S3 version; the command does not need S3 write access. Prepare a private JSON object with `source_id`, `catalog_version_id`, the original's `source_sha256`, `approved_non_sensitive: true`, and an `evidence` list of `{"locator": "page 2", "text": "<reviewed non-sensitive excerpt>"}` entries. Verify each locator and excerpt against the original before approval.
+
+The command checks the stored version, size, and full SHA-256, then publishes a new active catalog revision with those excerpts. The manifest is the complete evidence list for that revision, not a patch: include any existing approved excerpts you want to retain. This path does not accept run facts. The source's existing scope still governs access.
+
 ## Verified run lookup
 
 Run `catalog-import init-db` on an existing catalog before serving requests with this version. It creates the new `run_facts` table without changing existing rows or backfilling facts.
