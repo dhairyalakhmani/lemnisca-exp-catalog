@@ -157,6 +157,9 @@ def main() -> int:
     cli = argparse.ArgumentParser(description=__doc__)
     actions = cli.add_subparsers(dest='action', required=True)
     actions.add_parser('init-db')
+    actions.add_parser('init-semantic', help='initialize the optional PostgreSQL vector index')
+    indexer = actions.add_parser('index-semantic', help='embed one batch of eligible active excerpts')
+    indexer.add_argument('--batch-size', type=int, default=32)
     scanner = actions.add_parser('inventory')
     scanner.add_argument('root', type=Path)
     extractor = actions.add_parser('draft', help='propose excerpts from a reviewed, non-sensitive input')
@@ -200,6 +203,19 @@ def main() -> int:
         print(f"Drafted {len(result['evidence'])} excerpts; review required before publication.")
         return 0
     db = engine()
+    if args.action in ('init-semantic', 'index-semantic'):
+        from catalog.semantic import configuration, index_batch, init_semantic
+
+        if args.action == 'init-semantic':
+            init_semantic(db)
+        else:
+            if not 1 <= args.batch_size <= 128:
+                cli.error('batch size must be between 1 and 128')
+            encoder, sources = configuration(db)
+            if encoder is None:
+                cli.error('configure semantic search on PostgreSQL before indexing')
+            print(f'Indexed {index_batch(db, encoder, sources, args.batch_size)} excerpts')
+        return 0
     if args.action == 'init-db':
         Base.metadata.create_all(db)
         return 0

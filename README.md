@@ -111,6 +111,24 @@ Run IDs are matched exactly, ignoring ASCII letter case. Status must be one of `
 - `GET /api/v1/runs/R-17` returns status and run date independently, with a citation for each verified value. A field can be `verified`, `unknown`, or `conflict`; if neither field has visible facts, the API returns 404. Conflicts return two representative citations without choosing a value.
 - `POST /api/v1/chat` recognizes explicit questions such as `What is the status of R-17?` and `When did R-17 take place?` and uses exact lookup, not full-text search. Other questions still use cited search. Facts from withdrawn, inactive, or unauthorized sources do not participate.
 
+## Hybrid search for open-ended questions
+
+With hybrid search enabled, `/api/v1/search` and open-ended `/api/v1/chat` combine two shortlists: PostgreSQL full-text matches and cosine-similarity matches from a pgvector HNSW index. Reciprocal rank fusion deduplicates and ranks the combined candidates; the API returns only the requested number of cited excerpts. A paraphrase can match through the vector path even with no keyword hit. These are search results, not generated answers. Exact verified run lookups are unchanged.
+
+Enable this only for explicitly reviewed, non-sensitive sources. Hybrid evidence search is limited to that allowlist, including keyword fallback; an allowlisted source still must be in the caller's access scope and on its active version. Use a trusted local copy of a 384-dimensional symmetric Sentence Transformers model (for example, `all-MiniLM-L6-v2`). The app does not download a model or send queries or excerpts to a model service.
+
+```powershell
+.venv\Scripts\python -m pip install -e '.[semantic]'
+# After init-db, on PostgreSQL with the pgvector extension available:
+.venv\Scripts\catalog-import init-semantic
+$env:CATALOG_EMBEDDING_MODEL_DIR = 'C:\models\approved-embedding-model'
+$env:CATALOG_EMBEDDING_REVISION = 'approved-model-v1'
+$env:CATALOG_SEMANTIC_SOURCES = '["DEMO-01"]'
+.venv\Scripts\catalog-import index-semantic --batch-size 32
+```
+
+Repeat `index-semantic` until it reports zero, and run it again after publication to pick up new excerpts. Use a new revision identifier when model weights or configuration change and backfill before switching the API. Unindexed eligible excerpts can still match by keyword. SQLite and deployments without an embedding model keep the original keyword path. If vector retrieval fails at runtime, the API reports `cited_search` rather than `hybrid_search`. Benchmark recall and the cosine cutoff on approved queries before enabling in production; approximate search with selective permission filters can miss relevant results.
+
 ## S3 upload worker
 
 Use the local commands above for an offline demo. For S3, set `CATALOG_DATABASE_URL` to durable PostgreSQL, `CATALOG_S3_BUCKET` to a company-approved, private, versioning-enabled bucket, and `CATALOG_STAGING_ROOT` to the existing private staging directory. `init-db` adds queue tables to a database from the committed local prototype; it does not migrate a database that already ran the experimental single-PUT queue. For that experimental schema, drain jobs before switching and use a fresh database for the new worker unless the queue tables have been migrated. The worker needs `s3:PutObject` for multipart writes, `s3:ListMultipartUploadParts` to resume, and `s3:GetObject` and `s3:GetObjectVersion` for verification under `originals/`. It also needs `s3:ListBucket` so S3 returns 404 rather than 403 for a missing key. Use short-lived AWS credentials, bucket default encryption, and Block Public Access. If you use SSE-KMS, grant the worker the required KMS permissions. Do not grant object deletion to the worker. The query API needs no AWS credentials.
@@ -130,7 +148,7 @@ Use the local commands above for an offline demo. For S3, set `CATALOG_DATABASE_
 - **Recovery and visibility:** A worker claims an expiring lease. Transient failures retry with backoff and jitter; abandoned leases can be reclaimed. Only the latest source intent and current lease can activate evidence. The catalog update and job completion commit together; a failed upload leaves the prior active revision intact. Run the worker under a process supervisor. No raw-file serving is enabled.
 - **Operational limits:** Configure S3 `AbortIncompleteMultipartUpload` lifecycle cleanup with a window longer than your retry and recovery window. A crash between S3 initiating an upload and the job saving its ID can leave an incomplete upload for this rule to clean up. A crash can also leave a staging file or a completed but unreferenced object; reconcile these separately with a grace period and an active-job check. Failed jobs retain their staging files for retry. Do not expire published versions blindly. Test live AWS IAM/KMS, PostgreSQL concurrency, and restore of exact S3 references before using real data.
 
-Also not implemented: extraction beyond the draft adapters above, review queue, managed schema migrations, semantic search, validated observation queries, persistent chat, model synthesis, opt-in deep search, and production identity integration.
+Also not implemented: extraction beyond the adapters above, review queue, managed schema migrations, validated observation queries, persistent chat, model synthesis, opt-in deep search, and production identity integration.
 
 ```powershell
 .venv\Scripts\python -m pytest -q

@@ -1,6 +1,7 @@
 """Read-only API for approved evidence; no raw-document or upload routes."""
 from datetime import date
 import json
+import logging
 import os
 import re
 from secrets import compare_digest
@@ -10,6 +11,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select, text
+from sqlalchemy.exc import DBAPIError
 from fastapi.responses import HTMLResponse
 from catalog.ui import PAGE
 from sqlalchemy.orm import Session
@@ -52,7 +54,10 @@ class SearchReply(BaseModel):
 
 
 def create_app(database=None, credentials=None):
+    from catalog.semantic import configuration, fuse, semantic_candidates
+
     db = database if database is not None else engine()
+    encoder, semantic_sources = configuration(db)
     keys = credentials if credentials is not None else json.loads(os.environ['CATALOG_ACCESS_KEYS'])
     if not isinstance(keys, dict) or not keys or any(
         not isinstance(key, str) or len(key) < 24 or not isinstance(scopes, list)
@@ -82,9 +87,13 @@ def create_app(database=None, credentials=None):
                         title=title, locator=item.locator, excerpt=item.text[:1000])
 
     def lookup(query: str, scopes: list[str], source_id: str | None, limit: int) -> SearchReply:
-        stmt = visible(scopes)
-        if source_id:
-            stmt = stmt.where(Source.id == source_id)
+        base = visible(scopes)
+        if source_id is not None:
+            base = base.where(Source.id == source_id)
+        # Hybrid retrieval is limited to explicitly enabled non-sensitive sources.
+        if encoder is not None:
+            base = base.where(Source.id.in_(semantic_sources))
+        stmt = base
         terms = list(dict.fromkeys(re.findall(r'[^\W_]+', query.lower())))[:16]
         if terms:
             if db.dialect.name == 'postgresql':
@@ -95,11 +104,33 @@ def create_app(database=None, credentials=None):
                 stmt = stmt.where(or_(*(Evidence.text.icontains(term, autoescape=True) for term in terms)))
         else:
             return SearchReply(status='insufficient_evidence', message='Enter a search term.', citations=[])
+        ranked = stmt.order_by(Evidence.id)
+        mode = 'cited_search'
         with Session(db) as session:
-            citations = [evidence_record(row) for row in session.execute(stmt.order_by(Evidence.id).limit(limit))]
+            if encoder is None:
+                citations = [evidence_record(row) for row in session.execute(ranked.limit(limit))]
+            else:
+                # Collect two bounded lists; a missing keyword match does not gate semantic search.
+                depth = 32
+                lexical = session.scalars(ranked.with_only_columns(Evidence.id).limit(depth)).all()
+                semantic = []
+                try:
+                    vector, = encoder.encode([query])
+                    semantic = session.scalars(semantic_candidates(
+                        base, vector, encoder.revision, semantic_sources, depth)).all()
+                    mode = 'hybrid_search'
+                except (DBAPIError, ValueError, OSError, RuntimeError):
+                    session.rollback()
+                    logging.getLogger(__name__).warning('Semantic search unavailable; using keyword results')
+                ids = fuse(lexical, semantic)
+                # Reapply active-version and authorization filters when resolving citations.
+                rows = {row[0].id: row for row in session.execute(base.where(Evidence.id.in_(ids)))} if ids else {}
+                citations = [evidence_record(rows[key]) for key in ids if key in rows][:limit]
         if not citations:
-            return SearchReply(status='insufficient_evidence', message='No matching approved excerpts were found. This does not establish absence.', citations=[])
-        return SearchReply(status='matches', message='Matching excerpts, not a generated answer.', citations=citations)
+            return SearchReply(status='insufficient_evidence', mode=mode,
+                               message='No matching approved excerpts were found. This does not establish absence.', citations=[])
+        return SearchReply(status='matches', mode=mode, message='Matching excerpts, not a generated answer.',
+                           citations=citations)
 
     def verified_run(run_id: str, scopes: list[str], source_id: str | None = None) -> RunReply:
         # The run ID is the leading key of run_facts. No text matching is involved.
