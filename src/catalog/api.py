@@ -1,4 +1,5 @@
 """Read-only API for approved evidence; no raw-document or upload routes."""
+from datetime import date
 import json
 import os
 import re
@@ -13,7 +14,8 @@ from fastapi.responses import HTMLResponse
 from catalog.ui import PAGE
 from sqlalchemy.orm import Session
 
-from catalog.db import Evidence, Source, Version, engine, evidence_vector
+from catalog.db import Evidence, RunFact, Source, Version, engine, evidence_vector
+from catalog.runs import RUN_ID, lookup_intent
 
 
 class Citation(BaseModel):
@@ -28,6 +30,18 @@ class Citation(BaseModel):
 class Question(BaseModel):
     question: str = Field(min_length=1, max_length=500)
     source_id: str | None = Field(default=None, max_length=128)
+
+
+class VerifiedRunValue(BaseModel):
+    status: str  # verified, conflict, or unknown
+    value: str | date | None = None
+    citations: list[Citation]
+
+
+class RunReply(BaseModel):
+    run_id: str
+    status: VerifiedRunValue
+    run_date: VerifiedRunValue
 
 
 class SearchReply(BaseModel):
@@ -87,6 +101,42 @@ def create_app(database=None, credentials=None):
             return SearchReply(status='insufficient_evidence', message='No matching approved excerpts were found. This does not establish absence.', citations=[])
         return SearchReply(status='matches', message='Matching excerpts, not a generated answer.', citations=citations)
 
+    def verified_run(run_id: str, scopes: list[str], source_id: str | None = None) -> RunReply:
+        # The run ID is the leading key of run_facts. No text matching is involved.
+        stmt = (visible(scopes).add_columns(RunFact.kind, RunFact.status, RunFact.run_date)
+                .join(RunFact, RunFact.evidence_id == Evidence.id)
+                .where(RunFact.run_id == run_id).order_by(Evidence.id))
+        if source_id is not None:
+            stmt = stmt.where(Source.id == source_id)
+        found = {'status': {}, 'run_date': {}}
+        with Session(db) as session:
+            for item, title, source, kind, status, run_date in session.execute(stmt):
+                value = status if kind == 'status' else run_date
+                # Two distinct values suffice to show a conflict, each with its own citation.
+                matches = found[kind]
+                if len(matches) < 2 and value not in matches:
+                    matches[value] = evidence_record((item, title, source))
+
+        def summarize(matches):
+            if not matches:
+                return VerifiedRunValue(status='unknown', citations=[])
+            if len(matches) == 1:
+                value, citation = next(iter(matches.items()))
+                return VerifiedRunValue(status='verified', value=value, citations=[citation])
+            return VerifiedRunValue(status='conflict', citations=list(matches.values()))
+
+        return RunReply(run_id=run_id, status=summarize(found['status']),
+                        run_date=summarize(found['run_date']))
+
+    @app.get('/api/v1/runs/{run_id}', response_model=RunReply)
+    def run_details(run_id: str, scopes: list[str] = Depends(authorize)):
+        if not re.fullmatch(RUN_ID, run_id):
+            raise HTTPException(422, 'Invalid run ID')
+        result = verified_run(run_id.upper(), scopes)
+        if result.status.status == result.run_date.status == 'unknown':
+            raise HTTPException(404, 'Verified run facts not available')
+        return result
+
     @app.get('/', response_class=HTMLResponse, include_in_schema=False)
     def index():
         return PAGE
@@ -100,6 +150,20 @@ def create_app(database=None, credentials=None):
 
     @app.post('/api/v1/chat', response_model=SearchReply)
     def chat(question: Question, scopes: list[str] = Depends(authorize)):
+        if intent := lookup_intent(question.question):
+            run_id, kind = intent
+            result = verified_run(run_id, scopes, question.source_id)
+            field = result.status if kind == 'status' else result.run_date
+            label = 'status' if kind == 'status' else 'run date'
+            if field.status == 'verified':
+                value = str(field.value).replace('_', ' ')
+                message = f'Verified {label} for {run_id}: {value}.'
+            elif field.status == 'conflict':
+                message = f'Approved sources disagree on the {label} for {run_id}.'
+            else:
+                message = f'No verified {label} is available for {run_id}.'
+            return SearchReply(status=field.status, mode='verified_run_lookup', message=message,
+                               citations=field.citations)
         return lookup(question.question, scopes, question.source_id, 5)
 
     @app.get('/api/v1/evidence/{evidence_id}', response_model=Citation)

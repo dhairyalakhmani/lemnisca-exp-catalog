@@ -14,7 +14,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from catalog.db import UploadIntent, UploadJob
-from catalog.ingest.publish import activate, digest, lock_source, reviewed_input
+from catalog.ingest.publish import activate, digest, lock_source, reviewed_input, verify_reviewed_hash
 from catalog.ingest.staging import CHUNK, configured_root, stage
 
 MAX_ATTEMPTS = 8
@@ -42,6 +42,11 @@ def enqueue(session, root, entry, bucket, staging=None):
         raise ValueError('input and staging roots must be separate')
     job_id = uuid4().hex
     size, checksum, parts = stage(original, staging, job_id)
+    try:
+        verify_reviewed_hash(approval, checksum)
+    except ValueError:
+        (staging / job_id).unlink(missing_ok=True)
+        raise
     scope_hash = digest(approval['scope'].encode())[:32]
     key = f'originals/{scope_hash}/{checksum}'
     source = lock_source(session, approval['id'], approval['scope'])

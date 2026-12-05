@@ -37,6 +37,9 @@ Run `catalog-import inventory <folder>` to list files and ZIP members without ex
 | `src/catalog/db.py` | Defines records, database connection, and the PostgreSQL lexical index. |
 | `src/catalog/ingest/inventory.py` | Lists files and ZIP members without extracting or publishing them. |
 | `src/catalog/ingest/publish.py` | Implements the operator CLI, manifest validation, and activation of reviewed evidence. |
+| `src/catalog/ingest/draft.py` | Proposes unpublished excerpts and locators from selected files. |
+| `src/catalog/ingest/staging.py` | Streams originals into durable private staging before multipart upload. |
+| `tests/test_draft.py` | Tests draft locators, approval and publication, and rejection of changed originals. |
 | `src/catalog/ingest/uploads.py` | Queues originals, verifies S3 uploads, and recovers interrupted jobs. |
 | `src/catalog/api.py` | Enforces access scopes and serves approved search results and citations. |
 | `src/catalog/ui.py` | Provides the small browser client for those same API routes. |
@@ -48,9 +51,56 @@ Run `catalog-import inventory <folder>` to list files and ZIP members without ex
 | `pyproject.toml` | Declares packaging, dependencies, CLI entry point, and test settings. |
 | `.gitignore` | Excludes generated outputs, private local objects, and local settings. |
 
+## Upload-only intake for administrative run registers
+
+Configure `CATALOG_RUN_REGISTER_COLLECTIONS` on the operator host as a JSON mapping from collection names to access scopes. Enable it only for authorized, non-sensitive administrative run registers; the collection setting is a trust boundary, not a content classifier. Keep the input and private storage directories separate. For example, put this synthetic CSV in an otherwise empty intake directory:
+
+```csv
+Run ID,Status,Run Date
+R-17,Complete,2026-11-15
+```
+
+```powershell
+$env:CATALOG_RUN_REGISTER_COLLECTIONS = '{"registers":"demo"}'
+.venv\Scripts\catalog-import init-db
+.venv\Scripts\catalog-import submit .local\registers --collection registers
+```
+
+The operator supplies only the folder and collection. Intake assigns source IDs and titles, validates the rows, creates citations and run facts, and publishes through the existing pipeline. Add `--s3` to use the configured S3 worker; `queued` means not yet searchable. Repeated submissions under the same collection and relative filename reuse the source identity. Renames create new sources; removing a file from the folder does not withdraw an already published source.
+
+Intake scans top-level files. It accepts CSV and single-visible-sheet XLSX with exactly the three headers shown above, up to 500 data rows and 4 MiB per file. Extra fields, formulas, invalid rows, and unsupported formats are reported as `needs_review` and are not stored or published by this command. Incomplete downloads are skipped. Results are printed as JSON lines; an item needing review or failing sets a nonzero exit code, without preventing other eligible items in the batch from publishing. There is no HTTP upload endpoint or persistent review queue. Do not use this command to automatically publish the general experiment archive.
+
 ## Where evidence comes from today
 
-`examples/approved.json` contains a human-written `evidence` list with text and locators. `examples/incoming/log.txt` is the original. The importer reads the original as bytes for storage and checksumming; it neither extracts the excerpt from that file nor verifies the locator. The operator is responsible for checking both against the exact original before approving the manifest. `activate()` in `src/catalog/ingest/publish.py` writes the manifest excerpts to the evidence table and associates them with the source version. Search reads those rows, not the original object. Archive inventory does not extract evidence either. Format-specific parsers that propose excerpts and locators for approval are a separate milestone.
+`examples/approved.json` is still a hand-written example manifest. To generate an **unapproved** manifest from the synthetic original instead:
+
+```powershell
+.venv\Scripts\python -m pip install -e '.[test,extract]'
+New-Item -ItemType Directory -Force .local | Out-Null
+.venv\Scripts\catalog-import draft examples\incoming log.txt --id DEMO-01 --scope demo --title 'Synthetic equipment log' --output .local\draft.json
+```
+
+The draft command requires no database or AWS access. Keep its output private. Review warnings and check the excerpt text and locations against the original, remove any evidence or original not approved for the intended storage and audience, then set `approved` to `true` only for eligible content. Publish the reviewed manifest using the same `publish` command from the demo (or `publish --s3`). Keep `source_sha256` unchanged: both publication paths reject a modified original. Legacy manual manifests without a checksum still work but do not benefit from that check. The checksum binds file bytes, not the correctness of the reviewer’s edits. The database receives only the published excerpts; publication does not run extraction itself.
+
+Supported draft inputs are TXT (line), CSV (logical record), PDF (text layer, page), and XLSX (visible sheet and cell range for cached values). These are bounded excerpts, not exhaustive extraction. The 20 MiB draft input cap is separate from the S3 upload limit. PDF scans, spreadsheet charts/images and formula evaluation, DOCX, JPEG, MP4, HTML, and archive member extraction are not supported by this command. Use only selected, authorized non-sensitive files; do not batch-draft the company archive.
+
+## Verified run lookup
+
+Run `catalog-import init-db` on an existing catalog before serving requests with this version. It creates the new `run_facts` table without changing existing rows or backfilling facts.
+
+During draft review, optionally add `run_facts` to the manifest entry. A reviewer must verify that each cited excerpt supports its value for that exact run. Keep the generated `source_sha256` and use locators that remain in the approved `evidence` list. The importer validates the shape and citation link; it does not infer facts or verify their interpretation.
+
+```json
+"run_facts": [
+  {"run_id": "R-17", "kind": "status", "value": "completed", "locator": "line 1"},
+  {"run_id": "R-17", "kind": "run_date", "value": "2026-11-15", "locator": "line 2"}
+]
+```
+
+Run IDs are matched exactly, ignoring ASCII letter case. Status must be one of `planned`, `in_progress`, `completed`, `stopped`, `failed`, or `cancelled`. Dates use `YYYY-MM-DD` and refer to the date of the run, not when the report was written. Local publication and the S3 worker insert facts together with their cited evidence when activating a revision.
+
+- `GET /api/v1/runs/R-17` returns status and run date independently, with a citation for each verified value. A field can be `verified`, `unknown`, or `conflict`; if neither field has visible facts, the API returns 404. Conflicts return two representative citations without choosing a value.
+- `POST /api/v1/chat` recognizes explicit questions such as `What is the status of R-17?` and `When did R-17 take place?` and uses exact lookup, not full-text search. Other questions still use cited search. Facts from withdrawn, inactive, or unauthorized sources do not participate.
 
 ## S3 upload worker
 
@@ -71,7 +121,7 @@ Use the local commands above for an offline demo. For S3, set `CATALOG_DATABASE_
 - **Recovery and visibility:** A worker claims an expiring lease. Transient failures retry with backoff and jitter; abandoned leases can be reclaimed. Only the latest source intent and current lease can activate evidence. The catalog update and job completion commit together; a failed upload leaves the prior active revision intact. Run the worker under a process supervisor. No raw-file serving is enabled.
 - **Operational limits:** Configure S3 `AbortIncompleteMultipartUpload` lifecycle cleanup with a window longer than your retry and recovery window. A crash between S3 initiating an upload and the job saving its ID can leave an incomplete upload for this rule to clean up. A crash can also leave a staging file or a completed but unreferenced object; reconcile these separately with a grace period and an active-job check. Failed jobs retain their staging files for retry. Do not expire published versions blindly. Test live AWS IAM/KMS, PostgreSQL concurrency, and restore of exact S3 references before using real data.
 
-Also not implemented: format-specific extraction, review queue, managed schema migrations, semantic search, validated observation queries, persistent chat, model synthesis, opt-in deep search, and production identity integration.
+Also not implemented: extraction beyond the draft adapters above, review queue, managed schema migrations, semantic search, validated observation queries, persistent chat, model synthesis, opt-in deep search, and production identity integration.
 
 ```powershell
 .venv\Scripts\python -m pytest -q

@@ -16,7 +16,10 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
-from catalog.db import Base, Evidence, Source, UploadIntent, Version, engine
+from datetime import date
+
+from catalog.db import Base, Evidence, RunFact, Source, UploadIntent, Version, engine
+from catalog.runs import validate_facts
 
 LIMIT = 20 * 1024 * 1024
 KEY = re.compile(r'[A-Za-z0-9_.-]{1,128}\Z')
@@ -34,6 +37,14 @@ def read_bounded(path: Path, limit: int) -> bytes:
     return value
 
 
+def resolve_original(root: Path, file: str) -> Path:
+    relative = Path(file)
+    original = (root / relative).resolve(strict=True)
+    if relative.is_absolute() or not original.is_relative_to(root) or not original.is_file():
+        raise ValueError('original must be a regular file under the input root')
+    return original
+
+
 def reviewed_input(root: Path, entry: dict):
     """Validate the approval manifest and resolve the original without reading it."""
     if entry.get('approved') is not True:
@@ -41,10 +52,7 @@ def reviewed_input(root: Path, entry: dict):
     source_id, scope, title = (entry[key] for key in ('id', 'scope', 'title'))
     if not KEY.fullmatch(source_id) or not KEY.fullmatch(scope) or not 1 <= len(title) <= 300:
         raise ValueError('invalid source metadata')
-    relative = Path(entry['file'])
-    original = (root / relative).resolve(strict=True)
-    if relative.is_absolute() or not original.is_relative_to(root) or not original.is_file():
-        raise ValueError('original must be a regular file under the input root')
+    original = resolve_original(root, entry['file'])
     if original.suffix.lower() == '.crdownload':
         return None
     excerpts = entry['evidence']
@@ -56,7 +64,22 @@ def reviewed_input(root: Path, entry: dict):
         if not 1 <= len(locator) <= 300 or locator in locators or not 1 <= len(text.strip()) <= 4000:
             raise ValueError('invalid or duplicate evidence')
         locators.add(locator)
-    return {'id': source_id, 'scope': scope, 'title': title, 'evidence': excerpts}, original
+    approval = {'id': source_id, 'scope': scope, 'title': title, 'evidence': excerpts}
+    if 'run_facts' in entry:
+        approval['run_facts'] = validate_facts(entry['run_facts'], locators)
+        if approval['run_facts'] and 'source_sha256' not in entry:
+            raise ValueError('verified run facts require the reviewed source checksum')
+    if 'source_sha256' in entry:
+        expected = entry['source_sha256']
+        if not isinstance(expected, str) or not re.fullmatch(r'[0-9a-f]{64}', expected):
+            raise ValueError('invalid source checksum')
+        approval['source_sha256'] = expected
+    return approval, original
+
+
+def verify_reviewed_hash(approval: dict, checksum: str) -> None:
+    if approval.get('source_sha256', checksum) != checksum:
+        raise ValueError('source changed since evidence was drafted')
 
 
 def prepare(root: Path, entry: dict):
@@ -64,7 +87,9 @@ def prepare(root: Path, entry: dict):
     if reviewed is None:
         return None
     approval, original = reviewed
-    return approval, read_bounded(original, LIMIT)
+    data = read_bounded(original, LIMIT)
+    verify_reviewed_hash(approval, digest(data))
+    return approval, data
 
 
 def lock_source(session: Session, source_id: str, scope: str | None = None):
@@ -115,6 +140,15 @@ def activate(session: Session, source: Source, approval: dict, object_key: str, 
         for excerpt in excerpts:
             evidence_id = digest(f"{version_id}:{excerpt['locator']}".encode())
             session.add(Evidence(id=evidence_id, version_id=version_id, **{k: excerpt[k] for k in ('text', 'locator')}))
+        facts = approval.get('run_facts', [])
+        if facts:
+            session.flush()  # Insert cited evidence before its dependent facts.
+        for fact in facts:
+            value = fact['value']
+            session.add(RunFact(run_id=fact['run_id'], kind=fact['kind'],
+                                evidence_id=digest(f"{version_id}:{fact['locator']}".encode()),
+                                status=value if fact['kind'] == 'status' else None,
+                                run_date=date.fromisoformat(value) if fact['kind'] == 'run_date' else None))
     source.active = version_id
     return 'published'
 
@@ -125,6 +159,17 @@ def main() -> int:
     actions.add_parser('init-db')
     scanner = actions.add_parser('inventory')
     scanner.add_argument('root', type=Path)
+    extractor = actions.add_parser('draft', help='propose excerpts from a reviewed, non-sensitive input')
+    extractor.add_argument('root', type=Path)
+    extractor.add_argument('file')
+    extractor.add_argument('--id', required=True)
+    extractor.add_argument('--scope', required=True)
+    extractor.add_argument('--title', required=True)
+    extractor.add_argument('--output', type=Path, required=True)
+    submitter = actions.add_parser('submit', help='submit administrative run registers without a manifest')
+    submitter.add_argument('root', type=Path)
+    submitter.add_argument('--collection', required=True)
+    submitter.add_argument('--s3', action='store_true')
     importer = actions.add_parser('publish')
     importer.add_argument('root', type=Path)
     importer.add_argument('manifest', type=Path)
@@ -142,6 +187,17 @@ def main() -> int:
         from catalog.ingest.inventory import inventory
         for item in inventory(args.root):
             print(json.dumps(item))
+        return 0
+    if args.action == 'draft':
+        from catalog.ingest.draft import draft
+        try:
+            result = draft(args.root.resolve(strict=True), args.file, args.id, args.scope, args.title)
+            payload = json.dumps([result], indent=2, ensure_ascii=False)
+            with args.output.open('x', encoding='utf-8') as output:
+                output.write(payload + '\n')
+        except (OSError, ValueError, ImportError) as error:
+            cli.error(f'draft failed: {error}')
+        print(f"Drafted {len(result['evidence'])} excerpts; review required before publication.")
         return 0
     db = engine()
     if args.action == 'init-db':
@@ -182,7 +238,23 @@ def main() -> int:
         storage = Path(os.environ['CATALOG_PRIVATE_ROOT']).resolve()
         if storage.is_relative_to(root) or root.is_relative_to(storage):
             cli.error('input and private storage roots must be separate')
-    entries = json.loads(read_bounded(args.manifest, 4 * 1024 * 1024))
+    if args.action == 'submit':
+        from catalog.ingest.submit import submit
+
+        failed = False
+        try:
+            for result in submit(db, root, args.collection,
+                                 bucket=bucket if args.s3 else None,
+                                 storage=None if args.s3 else storage):
+                print(json.dumps(result))
+                failed |= result['status'] in ('failed', 'needs_review')
+        except (ValueError, OSError) as error:
+            cli.error(str(error))
+        return int(failed)
+    try:
+        entries = json.loads(read_bounded(args.manifest, 4 * 1024 * 1024))
+    except (OSError, ValueError) as error:
+        cli.error(f'invalid manifest ({type(error).__name__})')
     if not isinstance(entries, list):
         cli.error('manifest must be a JSON list')
     failed = False
