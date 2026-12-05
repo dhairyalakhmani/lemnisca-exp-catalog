@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from catalog.ingest.inventory import reparse
 from catalog.ingest.publish import KEY, digest, publish, read_bounded
+from catalog.ingest.register_documents import docx_register, pdf_register
 from catalog.runs import RUN_ID, STATUSES
 
 MAX_REGISTER_BYTES = 4 * 1024 * 1024
@@ -52,6 +53,10 @@ def spreadsheet(data):
         book.close()
 
 
+REGISTER_ADAPTERS = {'.xlsx': spreadsheet, '.pdf': pdf_register, '.docx': docx_register}
+REGISTER_TYPES = {'.csv', *REGISTER_ADAPTERS}
+
+
 def register_approval(root, path, collection, scope):
     """Expose only a closed set of normalized administrative fields, never arbitrary text."""
     suffix = path.suffix.lower()
@@ -60,7 +65,7 @@ def register_approval(root, path, collection, scope):
         rows = ((f'CSV record {n}', row) for n, row in enumerate(
             csv.reader(io.StringIO(data.decode('utf-8-sig'), newline=''), strict=True), 1))
     else:
-        rows = spreadsheet(data)
+        rows = REGISTER_ADAPTERS[suffix](data)
     evidence, facts, seen = [], [], set()
     try:
         _, header = next(rows, ('', ()))
@@ -119,7 +124,7 @@ def submit(db, root, collection, *, storage=None, bucket=None):
             if path.suffix.lower() == '.crdownload':
                 yield {**row, 'status': 'incomplete'}
                 continue
-            if path.suffix.lower() not in ('.csv', '.xlsx'):
+            if path.suffix.lower() not in REGISTER_TYPES:
                 yield {**row, 'status': 'needs_review', 'reason': 'unsupported_register_format'}
                 continue
             approval = register_approval(root, path, collection, scope)

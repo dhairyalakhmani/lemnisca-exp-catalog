@@ -68,7 +68,16 @@ $env:CATALOG_RUN_REGISTER_COLLECTIONS = '{"registers":"demo"}'
 
 The operator supplies only the folder and collection. Intake assigns source IDs and titles, validates the rows, creates citations and run facts, and publishes through the existing pipeline. Add `--s3` to use the configured S3 worker; `queued` means not yet searchable. Repeated submissions under the same collection and relative filename reuse the source identity. Renames create new sources; removing a file from the folder does not withdraw an already published source.
 
-Intake scans top-level files. It accepts CSV and single-visible-sheet XLSX with exactly the three headers shown above, up to 500 data rows and 4 MiB per file. Extra fields, formulas, invalid rows, and unsupported formats are reported as `needs_review` and are not stored or published by this command. Incomplete downloads are skipped. Results are printed as JSON lines; an item needing review or failing sets a nonzero exit code, without preventing other eligible items in the batch from publishing. There is no HTTP upload endpoint or persistent review queue. Do not use this command to automatically publish the general experiment archive.
+Intake scans top-level files and accepts up to 500 data rows and 4 MiB per file. Install `.[extract]` for the XLSX, PDF, and DOCX adapters. All four formats require the same three headers in order:
+
+| Format | Supported layout | Citation example |
+|---|---|---|
+| CSV | Three columns with the headers above | `CSV record 2` |
+| XLSX | One visible worksheet, no formulas | `'Status'!A2:C2` |
+| PDF | Unencrypted text PDF, at most 30 pages. Each page starts with `Run ID \| Status \| Run Date`, followed by one pipe-delimited row per extracted line. | `page 1, extracted text line 2` |
+| DOCX | One plain-text table with exactly three cells per row; no merged cells or other body content beyond empty paragraphs and section properties. | `DOCX table 1, row 2` |
+
+Scans, free-form reports, ambiguous layouts, invalid rows, and unsupported formats are reported as `needs_review` and are not stored or published by this command. Incomplete downloads are skipped. Results are printed as JSON lines; an item needing review or failing sets a nonzero exit code, without preventing other eligible items in the batch from publishing. There is no HTTP upload endpoint or persistent review queue. Do not use this command to automatically publish the general experiment archive.
 
 ## Where evidence comes from today
 
