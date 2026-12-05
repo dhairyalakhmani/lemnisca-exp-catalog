@@ -50,16 +50,34 @@ def inventory(root: Path):
     """Yield metadata only; needs_review does not imply extraction support."""
     if not root.is_dir() or reparse(root):
         raise ValueError('inventory root must be a regular directory')
-    for folder, directories, files in root.walk(follow_symlinks=False):
-        directories[:] = sorted(d for d in directories if not reparse(folder / d))
+    errors = []
+    for folder, directories, files in root.walk(follow_symlinks=False, on_error=errors.append):
+        descend = []
+        for name in sorted(directories):
+            path = folder / name
+            relative = path.relative_to(root).as_posix()
+            try:
+                if reparse(path):
+                    yield {'path': relative, 'status': 'skipped', 'reason': 'link_or_reparse_point'}
+                elif path.is_dir():
+                    descend.append(name)
+                else:
+                    yield {'path': relative, 'status': 'failed', 'reason': 'not_directory'}
+            except OSError as error:
+                yield {'path': relative, 'status': 'failed', 'reason': type(error).__name__}
+        directories[:] = descend
         for name in sorted(files):
             path = folder / name
             row = {'path': path.relative_to(root).as_posix()}
             try:
-                if reparse(path) or not path.is_file():
-                    yield {**row, 'status': 'skipped'}
+                if reparse(path):
+                    yield {**row, 'status': 'skipped', 'reason': 'link_or_reparse_point'}
                     continue
-                row['bytes'] = path.stat().st_size
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode):
+                    yield {**row, 'status': 'skipped', 'reason': 'not_regular_file'}
+                    continue
+                row['bytes'] = info.st_size
                 if path.suffix.lower() == '.zip':
                     row.update(status='container', members=archive_members(path))
                 else:
@@ -67,3 +85,7 @@ def inventory(root: Path):
             except (OSError, ValueError, BadZipFile) as error:
                 row.update(status='failed', reason=type(error).__name__)
             yield row
+    for error in errors:
+        path = Path(error.filename) if error.filename else root
+        relative = path.relative_to(root).as_posix() if path.is_relative_to(root) else '.'
+        yield {'path': relative, 'status': 'failed', 'reason': type(error).__name__}

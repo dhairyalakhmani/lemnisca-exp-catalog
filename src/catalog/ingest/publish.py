@@ -188,9 +188,14 @@ def main() -> int:
     args = cli.parse_args()
     if args.action == 'inventory':
         from catalog.ingest.inventory import inventory
-        for item in inventory(args.root):
-            print(json.dumps(item))
-        return 0
+        failed = False
+        try:
+            for item in inventory(args.root):
+                print(json.dumps(item))
+                failed |= item['status'] == 'failed'
+        except (OSError, ValueError) as error:
+            cli.error(str(error))
+        return int(failed)
     if args.action == 'draft':
         from catalog.ingest.draft import draft
         try:
