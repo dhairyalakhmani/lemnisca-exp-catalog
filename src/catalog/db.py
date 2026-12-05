@@ -19,6 +19,13 @@ class Source(Base):
     active: Mapped[str | None] = mapped_column(String(64))
 
 
+class SourceWithdrawal(Base):
+    """Distinguish an explicit withdrawal from a never-published registration."""
+
+    __tablename__ = 'source_withdrawals'
+    source_id: Mapped[str] = mapped_column(ForeignKey('sources.id'), primary_key=True)
+
+
 class Version(Base):
     __tablename__ = 'source_versions'
     id: Mapped[str] = mapped_column(String(64), primary_key=True)

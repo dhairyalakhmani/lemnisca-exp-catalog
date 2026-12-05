@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 
 from datetime import date
 
-from catalog.db import Base, Evidence, RunFact, Source, UploadIntent, Version, engine
+from catalog.db import Evidence, RunFact, Source, SourceWithdrawal, UploadIntent, Version, engine
 from catalog.runs import validate_facts
 
 LIMIT = 20 * 1024 * 1024
@@ -65,6 +65,14 @@ def reviewed_input(root: Path, entry: dict):
             raise ValueError('invalid or duplicate evidence')
         locators.add(locator)
     approval = {'id': source_id, 'scope': scope, 'title': title, 'evidence': excerpts}
+    if 'extraction_warnings' in entry:
+        warnings = entry['extraction_warnings']
+        if not isinstance(warnings, list) or len(warnings) > 250 or any(
+            not isinstance(warning, str) or not re.fullmatch(r'[a-z0-9_]{1,100}', warning)
+            for warning in warnings
+        ):
+            raise ValueError('invalid extraction warnings')
+        approval['extraction_warnings'] = warnings
     if 'run_facts' in entry:
         approval['run_facts'] = validate_facts(entry['run_facts'], locators)
         if approval['run_facts'] and 'source_sha256' not in entry:
@@ -107,13 +115,26 @@ def clear_intent(session: Session, source_id: str):
         session.delete(intent)
 
 
-def publish(session: Session, root: Path, storage: Path, entry: dict) -> str:
+def withdraw_source(session: Session, source_id: str) -> bool:
+    source = lock_source(session, source_id)
+    if source is None:
+        return False
+    clear_intent(session, source.id)
+    source.active = None
+    if session.get(SourceWithdrawal, source.id) is None:
+        session.add(SourceWithdrawal(source_id=source.id))
+    return True
+
+
+def publish(session: Session, root: Path, storage: Path, entry: dict, *, allow_restore=False) -> str:
     prepared = prepare(root, entry)
     if prepared is None:
         return 'skipped: not approved or incomplete'
     metadata, data = prepared
     object_key = digest(data)
     source = lock_source(session, metadata['id'], metadata['scope'])
+    if not allow_restore and session.get(SourceWithdrawal, source.id) is not None:
+        return 'withdrawn'
     clear_intent(session, source.id)
     storage.mkdir(parents=True, exist_ok=True)
     destination = storage / object_key
@@ -130,6 +151,9 @@ def publish(session: Session, root: Path, storage: Path, entry: dict) -> str:
 
 def activate(session: Session, source: Source, approval: dict, object_key: str, attributes: dict) -> str:
     excerpts = approval['evidence']
+    if 'extraction_warnings' in approval:
+        attributes = {**attributes, 'coverage': 'automatically_extracted_text',
+                      'extraction_warnings': approval['extraction_warnings']}
     version_id = digest(json.dumps([approval, object_key, attributes], sort_keys=True).encode())
     if source.active == version_id:
         return 'unchanged'
@@ -149,6 +173,8 @@ def activate(session: Session, source: Source, approval: dict, object_key: str, 
                                 evidence_id=digest(f"{version_id}:{fact['locator']}".encode()),
                                 status=value if fact['kind'] == 'status' else None,
                                 run_date=date.fromisoformat(value) if fact['kind'] == 'run_date' else None))
+    if withdrawal := session.get(SourceWithdrawal, source.id):
+        session.delete(withdrawal)  # A fresh, explicitly approved import may republish.
     source.active = version_id
     return 'published'
 
@@ -157,6 +183,7 @@ def main() -> int:
     cli = argparse.ArgumentParser(description=__doc__)
     actions = cli.add_subparsers(dest='action', required=True)
     actions.add_parser('init-db')
+    actions.add_parser('check-staging', help='check PostgreSQL TLS, pgvector, and private S3 settings')
     actions.add_parser('init-semantic', help='initialize the optional PostgreSQL vector index')
     indexer = actions.add_parser('index-semantic', help='embed one batch of eligible active excerpts')
     indexer.add_argument('--batch-size', type=int, default=32)
@@ -169,22 +196,34 @@ def main() -> int:
     extractor.add_argument('--scope', required=True)
     extractor.add_argument('--title', required=True)
     extractor.add_argument('--output', type=Path, required=True)
-    submitter = actions.add_parser('submit', help='submit administrative run registers without a manifest')
-    submitter.add_argument('root', type=Path)
-    submitter.add_argument('--collection', required=True)
-    submitter.add_argument('--s3', action='store_true')
+    headings = actions.add_parser('draft-pdf-headings', help='draft allowlisted administrative headings locally')
+    headings.add_argument('pdf', type=Path)
+    headings.add_argument('--output', type=Path, required=True)
     importer = actions.add_parser('publish')
     importer.add_argument('root', type=Path)
     importer.add_argument('manifest', type=Path)
     importer.add_argument('--s3', action='store_true', help='stage approved originals for the S3 worker')
+    importer.add_argument('--restore-withdrawn', action='store_true',
+                          help='explicitly permit restoration from this reviewed manifest')
     stored = actions.add_parser('publish-stored', help='publish reviewed evidence for a registered S3 original')
     stored.add_argument('manifest', type=Path)
     runner = actions.add_parser('worker')
     runner.add_argument('--once', action='store_true')
     status = actions.add_parser('upload-status')
     status.add_argument('job_id')
+    spool = actions.add_parser('check-upload-spool', help='find live upload intents missing staged originals')
+    spool.add_argument('--limit', type=int, default=100)
+    spool.add_argument('--after')
     retry = actions.add_parser('retry-upload')
     retry.add_argument('job_id')
+    exceptions = actions.add_parser('intake-exceptions', help='list intake exceptions as JSON lines')
+    exceptions.add_argument('--collection')
+    exceptions.add_argument('--status', choices=('open', 'dismissed', 'resolved', 'all'), default='open')
+    exceptions.add_argument('--limit', type=int, default=50)
+    exceptions.add_argument('--after')
+    exception_status = actions.add_parser('set-intake-exception', help='dismiss or reopen an intake exception')
+    exception_status.add_argument('exception_id')
+    exception_status.add_argument('status', choices=('dismissed', 'open'))
     remover = actions.add_parser('withdraw')
     remover.add_argument('source_id')
     args = cli.parse_args()
@@ -209,6 +248,17 @@ def main() -> int:
             cli.error(f'draft failed: {error}')
         print(f"Drafted {len(result['evidence'])} excerpts; review required before publication.")
         return 0
+    if args.action == 'draft-pdf-headings':
+        from catalog.ingest.pdf_headings import draft_pdf_headings
+
+        try:
+            result = draft_pdf_headings(args.pdf)
+            with args.output.open('x', encoding='utf-8') as output:
+                output.write(json.dumps(result, indent=2) + '\n')
+        except (OSError, ValueError, ImportError) as error:
+            cli.error(f'PDF heading draft failed ({type(error).__name__})')
+        print(f"Drafted {len(result['evidence'])} administrative headings; review required.")
+        return 0
     db = engine()
     if args.action in ('init-semantic', 'index-semantic'):
         from catalog.semantic import configuration, index_batch, init_semantic
@@ -223,9 +273,43 @@ def main() -> int:
                 cli.error('configure semantic search on PostgreSQL before indexing')
             print(f'Indexed {index_batch(db, encoder, sources, args.batch_size)} excerpts')
         return 0
-    if args.action == 'init-db':
-        Base.metadata.create_all(db)
+    if args.action in ('intake-exceptions', 'set-intake-exception'):
+        from catalog.ingest.exceptions import list_exceptions, set_exception_status
+
+        try:
+            if args.action == 'intake-exceptions':
+                for row in list_exceptions(db, collection=args.collection, status=args.status,
+                                           limit=args.limit, after=args.after):
+                    print(json.dumps(row))
+            else:
+                print(json.dumps(set_exception_status(db, args.exception_id, args.status)))
+        except ValueError as error:
+            cli.error(str(error))
         return 0
+    if args.action == 'init-db':
+        from catalog.ingest.exceptions import IntakeException
+
+        # Import the queue model before resolving the full bootstrap metadata.
+        IntakeException.metadata.create_all(db)
+        return 0
+    if args.action == 'check-staging':
+        import boto3
+        from botocore.exceptions import BotoCoreError, ClientError
+        from sqlalchemy.exc import SQLAlchemyError
+        from catalog.staging import check_bucket, check_database
+
+        bucket = os.getenv('CATALOG_S3_BUCKET', '')
+        owner = os.getenv('CATALOG_S3_BUCKET_OWNER', '')
+        if not bucket or not re.fullmatch(r'[0-9]{12}', owner):
+            cli.error('configure CATALOG_S3_BUCKET and CATALOG_S3_BUCKET_OWNER')
+        try:
+            checks = check_bucket(boto3.client('s3'), bucket, owner)
+            database = check_database(db)
+        except (BotoCoreError, ClientError, SQLAlchemyError, KeyError, ValueError) as error:
+            cli.error(f'staging check failed ({type(error).__name__})')
+        print(json.dumps({'s3': checks, 'database': database}))
+        vector_ready = not os.getenv('CATALOG_EMBEDDING_MODEL_DIR') or bool(database['pgvector_version'])
+        return int(not (all(checks.values()) and database['tls_active'] and vector_ready))
     if args.action == 'publish-stored':
         import boto3
         from botocore.exceptions import BotoCoreError, ClientError
@@ -256,6 +340,16 @@ def main() -> int:
                 cli.error('unknown job')
             print(json.dumps({'id': job.id, 'state': job.state, 'attempts': job.attempts, 'error': job.error}))
         return 0
+    if args.action == 'check-upload-spool':
+        from catalog.ingest.staging import configured_root
+        from catalog.ingest.uploads import check_spool
+
+        try:
+            result = check_spool(db, configured_root(), limit=args.limit, after=args.after)
+        except (KeyError, ValueError, OSError):
+            cli.error('configure a readable CATALOG_STAGING_ROOT and supply a valid limit and cursor')
+        print(json.dumps(result))
+        return int(bool(result['issues']))
     if args.action == 'retry-upload':
         from catalog.ingest.uploads import retry_failed
         if not retry_failed(db, args.job_id):
@@ -263,11 +357,8 @@ def main() -> int:
         return 0
     if args.action == 'withdraw':
         with Session(db) as session, session.begin():
-            source = lock_source(session, args.source_id)
-            if source is None:
+            if not withdraw_source(session, args.source_id):
                 cli.error('unknown source')
-            clear_intent(session, source.id)
-            source.active = None
         return 0
     root = args.root.resolve(strict=True)
     if args.s3:
@@ -279,19 +370,6 @@ def main() -> int:
         storage = Path(os.environ['CATALOG_PRIVATE_ROOT']).resolve()
         if storage.is_relative_to(root) or root.is_relative_to(storage):
             cli.error('input and private storage roots must be separate')
-    if args.action == 'submit':
-        from catalog.ingest.submit import submit
-
-        failed = False
-        try:
-            for result in submit(db, root, args.collection,
-                                 bucket=bucket if args.s3 else None,
-                                 storage=None if args.s3 else storage):
-                print(json.dumps(result))
-                failed |= result['status'] in ('failed', 'needs_review')
-        except (ValueError, OSError) as error:
-            cli.error(str(error))
-        return int(failed)
     try:
         entries = json.loads(read_bounded(args.manifest, 4 * 1024 * 1024))
     except (OSError, ValueError) as error:
@@ -302,7 +380,12 @@ def main() -> int:
     for index, entry in enumerate(entries, 1):
         try:
             with Session(db) as session, session.begin():
-                status = enqueue(session, root, entry, bucket) if args.s3 else publish(session, root, storage, entry)
+                if args.s3:
+                    result = enqueue(session, root, entry, bucket, allow_restore=args.restore_withdrawn)
+                    status = f'{result.status}: {result.job_id}' if result.job_id else result.status
+                else:
+                    status = publish(session, root, storage, entry, allow_restore=args.restore_withdrawn)
+            failed |= status == 'withdrawn'
             print(f'{index}: {status}')
         except (TypeError, ValueError, KeyError, OSError, AttributeError) as error:
             failed = True

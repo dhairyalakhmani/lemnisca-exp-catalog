@@ -13,7 +13,7 @@ from botocore.exceptions import BotoCoreError, ClientError, ConnectionError, HTT
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from catalog.db import UploadIntent, UploadJob
+from catalog.db import SourceWithdrawal, UploadIntent, UploadJob
 from catalog.ingest.publish import activate, digest, lock_source, reviewed_input, verify_reviewed_hash
 from catalog.ingest.staging import CHUNK, configured_root, stage
 
@@ -32,11 +32,19 @@ class Claim:
     attempt: int
 
 
-def enqueue(session, root, entry, bucket, staging=None):
+@dataclass(frozen=True)
+class Submission:
+    status: str
+    job_id: str | None = None
+
+
+def enqueue(session, root, entry, bucket, staging=None, *, allow_restore=False):
     reviewed = reviewed_input(root, entry)
     if reviewed is None:
-        return 'skipped: not approved or incomplete'
+        return Submission('skipped: not approved or incomplete')
     approval, original = reviewed
+    if not allow_restore and session.get(SourceWithdrawal, approval['id']) is not None:
+        return Submission('withdrawn')
     staging = staging if staging is not None else configured_root()
     if staging.is_relative_to(root) or root.is_relative_to(staging):
         raise ValueError('input and staging roots must be separate')
@@ -50,12 +58,19 @@ def enqueue(session, root, entry, bucket, staging=None):
     scope_hash = digest(approval['scope'].encode())[:32]
     key = f'originals/{scope_hash}/{checksum}'
     source = lock_source(session, approval['id'], approval['scope'])
+    # Recheck under the same source lock as withdraw_source: staging can be slow.
+    if not allow_restore and session.get(SourceWithdrawal, source.id) is not None:
+        (staging / job_id).unlink(missing_ok=True)
+        return Submission('withdrawn')
     intent = session.get(UploadIntent, source.id)
     if intent:
-        current = session.get(UploadJob, intent.job_id)
-        if (current.bucket, current.object_key, current.approval) == (bucket, key, approval):
+        current = session.get(UploadJob, intent.job_id, with_for_update=True)
+        if (current.state in ('queued', 'uploading', 'complete')
+                and (current.bucket, current.object_key, current.approval) == (bucket, key, approval)):
             (staging / job_id).unlink()
-            return f'{current.state}: {current.id}'
+            return Submission(current.state, current.id)
+        # A failed job's spool may be missing or corrupt. Keep its history but
+        # use the newly synced bytes and a fresh retry budget for the new intent.
     session.add(UploadJob(id=job_id, source_id=source.id, bucket=bucket, object_key=key,
                           checksum=checksum, size=size, part_size=parts, approval=approval,
                           state='queued', available_at=time.time()))
@@ -64,7 +79,7 @@ def enqueue(session, root, entry, bucket, staging=None):
         intent.job_id = job_id
     else:
         session.add(UploadIntent(source_id=source.id, job_id=job_id))
-    return f'queued: {job_id}'
+    return Submission('queued', job_id)
 
 
 def claim(db, now):
@@ -271,6 +286,37 @@ def run_one(db, s3, staging=None):
         except OSError:
             pass  # The commit succeeded; leftover staging can be reclaimed offline.
     return state
+
+
+def check_spool(db, staging, *, limit=100, after=None):
+    """Inspect one page of current unfinished intents without changing queue state."""
+    import re
+    import stat
+
+    if not 1 <= limit <= 200 or (after is not None and not re.fullmatch(r'[0-9a-f]{32}', after)):
+        raise ValueError('limit must be 1–200 and cursor must be a job ID')
+    stmt = (select(UploadJob.id, UploadJob.state, UploadJob.size)
+            .join(UploadIntent, UploadIntent.job_id == UploadJob.id)
+            .where(UploadJob.state.in_(('queued', 'uploading', 'failed'))).order_by(UploadJob.id))
+    if after is not None:
+        stmt = stmt.where(UploadJob.id > after)
+    with Session(db) as session:
+        rows = session.execute(stmt.limit(limit + 1)).all()
+    issues = []
+    for job_id, state, size in rows[:limit]:
+        try:
+            observed = (staging / job_id).lstat()
+        except FileNotFoundError:
+            reason = 'missing'
+        except OSError:
+            reason = 'unreadable'
+        else:
+            if stat.S_ISREG(observed.st_mode) and observed.st_size == size:
+                continue
+            reason = 'not_regular' if not stat.S_ISREG(observed.st_mode) else 'size_mismatch'
+        issues.append(dict(job_id=job_id, state=state, reason=reason))
+    return dict(checked=min(len(rows), limit), issues=issues,
+                next_cursor=rows[limit - 1].id if len(rows) > limit else None)
 
 
 def retry_failed(db, job_id):

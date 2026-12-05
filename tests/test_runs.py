@@ -61,6 +61,32 @@ def test_direct_lookup_and_chat_do_not_match_text(catalog):
         assert chat['mode'] == 'cited_search'
 
 
+@pytest.mark.parametrize('phrase', ['And the date?', 'When was it conducted?'])
+def test_follow_up_rechecks_current_permissions_and_evidence(catalog, phrase, monkeypatch):
+    monkeypatch.setenv('CATALOG_DEEP_SEARCH_SOURCES', '["schedule"]')
+    db, _, _, _ = catalog
+    token, other = 'a' * 32, 'b' * 32
+    auth = {'Authorization': f'Bearer {token}'}
+    with TestClient(create_app(db, {token: ['ops'], other: ['other']})) as client:
+        first = client.post('/api/v1/chat', json={'question': 'Status of R-17?'}, headers=auth).json()
+        follow_up = {'question': phrase, 'follow_up_run_id': first['follow_up_run_id']}
+        assert client.post('/api/v1/deep-searches', json=follow_up, headers=auth).status_code == 422
+        no_context = client.post('/api/v1/chat', json={'question': phrase}, headers=auth).json()
+        assert no_context['status'] == 'unknown' and not no_context['citations']
+        assert follow_up['follow_up_run_id'] == 'R-17'
+        second = client.post('/api/v1/chat', json=follow_up, headers=auth).json()
+        assert second['status'] == 'verified' and '2026-11-15' in second['message']
+        assert second['citations']
+        for payload, headers in ((follow_up, {'Authorization': f'Bearer {other}'}),
+                                 ({**follow_up, 'source_id': 'unknown'}, auth)):
+            result = client.post('/api/v1/chat', json=payload, headers=headers).json()
+            assert result['status'] == 'unknown' and not result['citations']
+        with Session(db) as session, session.begin():
+            session.get(Source, 'schedule').active = None
+        result = client.post('/api/v1/chat', json=follow_up, headers=auth).json()
+        assert result['status'] == 'unknown' and result['follow_up_run_id'] is None
+
+
 def test_conflict_then_withdrawal_and_revision(catalog):
     db, root, private, entry = catalog
     other = {**entry, 'id': 'other', 'run_facts': [{**entry['run_facts'][0], 'value': 'stopped'}]}

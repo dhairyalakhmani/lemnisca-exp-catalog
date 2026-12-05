@@ -12,6 +12,7 @@ New-Item -ItemType Directory -Force .local | Out-Null
 $env:CATALOG_DATABASE_URL = 'sqlite:///.local/demo.db'
 $env:CATALOG_PRIVATE_ROOT = "$PWD\.local\objects"
 $token = .venv\Scripts\python -c "import secrets; print(secrets.token_urlsafe(32))"
+$env:CATALOG_ENABLE_STATIC_TOKENS = '1' # Local development only
 $env:CATALOG_ACCESS_KEYS = @{ $token = @('demo') } | ConvertTo-Json -Compress
 .venv\Scripts\catalog-import init-db
 .venv\Scripts\catalog-import publish examples\incoming examples\approved.json
@@ -50,33 +51,9 @@ Run `catalog-import inventory <folder>` to recursively list files with root-rela
 | `pyproject.toml` | Declares packaging, dependencies, CLI entry point, and test settings. |
 | `.gitignore` | Excludes generated outputs, private local objects, and local settings. |
 
-## Upload-only intake for administrative run registers
+## Manual evidence publication
 
-Configure `CATALOG_RUN_REGISTER_COLLECTIONS` on the operator host as a JSON mapping from collection names to access scopes. Enable it only for authorized, non-sensitive administrative run registers; the collection setting is a trust boundary, not a content classifier. Keep the input and private storage directories separate. For example, put this synthetic CSV in an otherwise empty intake directory:
-
-```csv
-Run ID,Status,Run Date
-R-17,Complete,2026-11-15
-```
-
-```powershell
-$env:CATALOG_RUN_REGISTER_COLLECTIONS = '{"registers":"demo"}'
-.venv\Scripts\catalog-import init-db
-.venv\Scripts\catalog-import submit .local\registers --collection registers
-```
-
-The operator supplies only the folder and collection. Intake assigns source IDs and titles, validates the rows, creates citations and run facts, and publishes through the existing pipeline. Add `--s3` to use the configured S3 worker; `queued` means not yet searchable. Repeated submissions under the same collection and relative filename reuse the source identity. Renames create new sources; removing a file from the folder does not withdraw an already published source.
-
-Intake scans the folder recursively and reports root-relative paths. It skips links and reparse points, reports unreadable paths as failures, and does not extract ZIP archives. It accepts up to 500 data rows and 4 MiB per file. Install `.[extract]` for the XLSX, PDF, and DOCX adapters. All four formats require the same three headers in order:
-
-| Format | Supported layout | Citation example |
-|---|---|---|
-| CSV | Three columns with the headers above | `CSV record 2` |
-| XLSX | One visible worksheet, no formulas | `'Status'!A2:C2` |
-| PDF | Unencrypted text PDF, at most 30 pages. Each page starts with `Run ID \| Status \| Run Date`, followed by one pipe-delimited row per extracted line. | `page 1, extracted text line 2` |
-| DOCX | One plain-text table with exactly three cells per row; no merged cells or other body content beyond empty paragraphs and section properties. | `DOCX table 1, row 2` |
-
-Scans, free-form reports, ambiguous layouts, invalid rows, and unsupported formats are reported as `needs_review` and are not stored or published by this command. Incomplete downloads are skipped. Results are printed as JSON lines; an item needing review or failing sets a nonzero exit code, without preventing other eligible items in the batch from publishing. There is no HTTP upload endpoint or persistent review queue. Do not use this command to automatically publish the general experiment archive.
+Only operators can publish evidence. Use `catalog-import publish <root> <reviewed-manifest.json>` (add `--s3` to upload and verify the original before publication), or `catalog-import publish-stored <reviewed-manifest.json>` for an eligible registered S3 original. There is no automatic submission or HTTP upload command. An original without published evidence is not searchable in chat. Inventory and optional local drafts do not publish anything.
 
 ## Where evidence comes from today
 
@@ -90,7 +67,7 @@ New-Item -ItemType Directory -Force .local | Out-Null
 
 The draft command requires no database or AWS access. Keep its output private. Review warnings and check the excerpt text and locations against the original, remove any evidence or original not approved for the intended storage and audience, then set `approved` to `true` only for eligible content. Publish the reviewed manifest using the same `publish` command from the demo (or `publish --s3`). Keep `source_sha256` unchanged: both publication paths reject a modified original. Legacy manual manifests without a checksum still work but do not benefit from that check. The checksum binds file bytes, not the correctness of the reviewer’s edits. The database receives only the published excerpts; publication does not run extraction itself.
 
-Supported draft inputs are TXT (line), CSV (logical record), PDF (text layer, page), and XLSX (visible sheet and cell range for cached values). These are bounded excerpts, not exhaustive extraction. The 20 MiB draft input cap is separate from the S3 upload limit. PDF scans, spreadsheet charts/images and formula evaluation, DOCX, JPEG, MP4, HTML, and archive member extraction are not supported by this command. Use only selected, authorized non-sensitive files; do not batch-draft the company archive.
+Supported draft inputs are TXT (line), CSV (logical record), PDF (text layer, page), XLSX (visible sheet and cell range for cached values), and DOCX (body paragraphs and table rows). These are bounded excerpts, not exhaustive extraction. The 20 MiB draft input cap is separate from the S3 upload limit. PDF scans, spreadsheet charts/images and formula evaluation, JPEG, MP4, HTML, and archive member extraction are not supported by this command. Use only selected, authorized non-sensitive files; do not batch-draft the company archive.
 
 ## Publish reviewed excerpts from an existing S3 original
 
@@ -102,7 +79,7 @@ The command checks the stored version, size, and full SHA-256, then publishes a 
 
 ## Verified run lookup
 
-Run `catalog-import init-db` on an existing catalog before serving requests with this version. It creates the new `run_facts` table without changing existing rows or backfilling facts.
+Run `catalog-import init-db` on an existing catalog before serving requests with this version. It creates missing tables, including `run_facts` and `source_withdrawals`, without changing existing rows. Withdrawals made before this upgrade for never-published registrations cannot be inferred from the old schema; reapply any known withdrawals before enabling `publish-stored`.
 
 During draft review, optionally add `run_facts` to the manifest entry. A reviewer must verify that each cited excerpt supports its value for that exact run. Keep the generated `source_sha256` and use locators that remain in the approved `evidence` list. The importer validates the shape and citation link; it does not infer facts or verify their interpretation.
 
@@ -116,7 +93,17 @@ During draft review, optionally add `run_facts` to the manifest entry. A reviewe
 Run IDs are matched exactly, ignoring ASCII letter case. Status must be one of `planned`, `in_progress`, `completed`, `stopped`, `failed`, or `cancelled`. Dates use `YYYY-MM-DD` and refer to the date of the run, not when the report was written. Local publication and the S3 worker insert facts together with their cited evidence when activating a revision.
 
 - `GET /api/v1/runs/R-17` returns status and run date independently, with a citation for each verified value. A field can be `verified`, `unknown`, or `conflict`; if neither field has visible facts, the API returns 404. Conflicts return two representative citations without choosing a value.
-- `POST /api/v1/chat` recognizes explicit questions such as `What is the status of R-17?` and `When did R-17 take place?` and uses exact lookup, not full-text search. Other questions still use cited search. Facts from withdrawn, inactive, or unauthorized sources do not participate.
+- `POST /api/v1/chat` recognizes explicit questions such as `What is the status of R-17?` and `When did R-17 take place?` and uses exact lookup, not full-text search. Other questions use cited search, with optional extractive answers. Facts from withdrawn, inactive, or unauthorized sources do not participate.
+
+### Optional extractive answers
+
+Hosted answers are off by default. Enable them only in an approved deployment where both user questions and explicitly reviewed evidence can be sent to the provider. Install the `answers` extra, configure provider credentials in the deployment, set `CATALOG_ENABLE_HOSTED_ANSWERS=1`, and set `CATALOG_HOSTED_ANSWER_EVIDENCE` to a JSON array of exact evidence IDs approved for external processing. Do not allowlist experimental procedures, sensitive biological details, or confidential material. A new evidence revision needs fresh approval. Keep upstream request and response bodies out of logs.
+
+Chat sends only the current question and at most four eligible excerpts of up to 1,000 characters each. It sends no originals, titles, locators, or conversation history. A successful response has `status: answered`, `mode: extractive_answer`, and an `answer` array of `{quote, evidence_id}` objects pointing to the returned `citations`. The server checks that each quote occurs verbatim in the cited excerpt and rechecks that all input evidence is still visible before returning the answer. This verifies attribution, not whether a selected quote fully answers the question. If the selector abstains, chat returns `insufficient_evidence`; on provider failure or invalid output, it can return ordinary search matches, but not an answer. Verified run lookups and the search endpoint do not call the provider.
+
+### Verified run follow-ups
+
+After a cited run lookup, `/api/v1/chat` returns `follow_up_run_id`. Send it on the next turn with a question such as `And the date?` or `And the status?`. If the first request used `source_id`, send the same filter on the follow-up. The browser carries only the last run ID and resets it when the credential changes. The API rechecks active evidence and access each time; the run ID grants no access. An explicit run ID in the new question takes precedence. Open-ended questions still return cited excerpts, not synthesized answers.
 
 ## Hybrid search for open-ended questions
 
@@ -145,6 +132,8 @@ Set `CATALOG_DEEP_SEARCH_SOURCES` to a JSON array of explicitly approved, non-se
 - **Operational limits:** The prototype keeps jobs in memory, with two worker threads, one active job per token, a 30-second cooperative budget, and a short expiry for results. Cancellation discards job results; it does not instantly interrupt an in-flight query or model call. Run one API process for this feature: jobs are not shared among replicas and do not survive restarts. A missing result does not establish absence.
 
 ## S3 upload worker
+
+For AWS preflight, acceptance checks, and rollout requirements, see the [staging runbook](STAGING.md).
 
 Use the local commands above for an offline demo. For S3, set `CATALOG_DATABASE_URL` to durable PostgreSQL, `CATALOG_S3_BUCKET` to a company-approved, private, versioning-enabled bucket, and `CATALOG_STAGING_ROOT` to the existing private staging directory. `init-db` adds queue tables to a database from the committed local prototype; it does not migrate a database that already ran the experimental single-PUT queue. For that experimental schema, drain jobs before switching and use a fresh database for the new worker unless the queue tables have been migrated. The worker needs `s3:PutObject` for multipart writes, `s3:ListMultipartUploadParts` to resume, and `s3:GetObject` and `s3:GetObjectVersion` for verification under `originals/`. It also needs `s3:ListBucket` so S3 returns 404 rather than 403 for a missing key. Use short-lived AWS credentials, bucket default encryption, and Block Public Access. If you use SSE-KMS, grant the worker the required KMS permissions. Do not grant object deletion to the worker. The query API needs no AWS credentials.
 

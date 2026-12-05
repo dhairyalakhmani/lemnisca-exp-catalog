@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from catalog.api import create_app
 from catalog.db import Base, Source, Version
+from catalog.ingest.publish import withdraw_source
 from catalog.ingest.stored_evidence import publish_stored
 
 
@@ -70,6 +71,31 @@ def test_publish_reviewed_excerpt_on_active_structure_revision(registered):
         assert session.get(Version, active).attributes['version_id'] == 'object-v1'
     with pytest.raises(ValueError, match='active version'):
         publish_stored(db, s3, entry, bucket='test-bucket', owner='123456789012')
+
+
+@pytest.mark.parametrize('during_verification', [False, True])
+def test_withdrawal_blocks_first_publication(registered, during_verification):
+    db, entry, s3 = registered
+
+    def withdraw():
+        with Session(db) as session, session.begin():
+            assert withdraw_source(session, 'fixture')
+            assert withdraw_source(session, 'fixture')  # Repeated requests are safe.
+
+    if during_verification:
+        head = s3.head_object
+
+        def head_and_withdraw(**kwargs):
+            withdraw()
+            return head(**kwargs)
+
+        s3.head_object = head_and_withdraw
+    else:
+        withdraw()
+    with pytest.raises(ValueError, match='source is withdrawn'):
+        publish_stored(db, s3, entry, bucket='test-bucket', owner='123456789012')
+    with Session(db) as session:
+        assert session.get(Source, 'fixture').active is None
 
 
 def test_checksum_mismatch_does_not_publish(registered):

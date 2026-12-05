@@ -23,9 +23,16 @@ def plain(data):
 
 def pdf(data):
     from pypdf import PdfReader
+    from pypdf.errors import PyPdfError
 
     yield None, 'pdf_text_only_no_ocr_or_visual_extraction'
-    reader = PdfReader(io.BytesIO(data))
+    try:
+        yield from pdf_pages(PdfReader(io.BytesIO(data), strict=True))
+    except (PyPdfError, TypeError, IndexError, RecursionError, NotImplementedError) as error:
+        raise ValueError('PDF requires review') from error
+
+
+def pdf_pages(reader):
     if reader.is_encrypted:
         raise ValueError('encrypted PDFs are not supported')
     for page_no, page in enumerate(reader.pages, 1):
@@ -79,16 +86,54 @@ def tabular(data):
             yield f'CSV record {index}', ' | '.join(row)
 
 
-ADAPTERS = {'.txt': plain, '.csv': tabular, '.pdf': pdf, '.xlsx': workbook}
+def document(data):
+    from defusedxml import ElementTree
+    from defusedxml.common import DefusedXmlException
+    from catalog.ingest.register_documents import W
+
+    with ZipFile(io.BytesIO(data)) as archive:
+        entries = archive.infolist()
+        if (len(entries) > 5000 or sum(e.file_size for e in entries) > 64 * 1024 * 1024
+                or len({e.filename for e in entries}) != len(entries)):
+            raise ValueError('invalid DOCX container or parser limit exceeded')
+        with archive.open('word/document.xml') as stream:
+            xml = stream.read(4 * 1024 * 1024 + 1)
+    if len(xml) > 4 * 1024 * 1024:
+        raise ValueError('DOCX body exceeds parser limit')
+    try:
+        root = ElementTree.fromstring(xml, forbid_dtd=True)
+    except DefusedXmlException as error:
+        raise ValueError('unsafe DOCX XML') from error
+    body = root.find(W + 'body')
+    if root.tag != W + 'document' or body is None:
+        raise ValueError('missing DOCX body')
+    yield None, 'docx_body_only_no_images_headers_or_footnotes'
+    table = paragraph = 0
+    for block in body:
+        if block.tag == W + 'p':
+            paragraph += 1
+            yield f'DOCX paragraph {paragraph}', ''.join(node.text or '' for node in block.iter(W + 't'))
+        elif block.tag == W + 'tbl':
+            table += 1
+            for index, row in enumerate(block.findall(W + 'tr'), 1):
+                values = [' '.join(''.join(n.text or '' for n in p.iter(W + 't'))
+                                   for p in cell.findall(W + 'p')) for cell in row.findall(W + 'tc')]
+                if any(value.strip() for value in values):
+                    yield f'DOCX table {table}, row {index}', ' | '.join(values)
+        elif block.tag != W + 'sectPr':
+            yield None, 'unsupported_docx_body_block'
 
 
-def draft(root: Path, file: str, source_id: str, scope: str, title: str) -> dict:
+ADAPTERS = {'.txt': plain, '.csv': tabular, '.pdf': pdf, '.xlsx': workbook, '.docx': document}
+
+
+def draft(root: Path, file: str, source_id: str, scope: str, title: str, *, max_excerpts=MAX_EXCERPTS) -> dict:
     if not KEY.fullmatch(source_id) or not KEY.fullmatch(scope) or not 1 <= len(title) <= 300:
         raise ValueError('invalid source metadata')
     source = resolve_original(root, file)
     adapter = ADAPTERS.get(source.suffix.lower())
     if adapter is None:
-        raise ValueError('unsupported draft format; supported: TXT, CSV, PDF, XLSX')
+        raise ValueError('unsupported draft format; supported: TXT, CSV, PDF, XLSX, DOCX')
     data = read_bounded(source, MAX_INPUT)
     result = {'id': source_id, 'scope': scope, 'title': title, 'file': file,
               'approved': False, 'source_sha256': digest(data), 'evidence': [], 'draft_warnings': []}
@@ -100,7 +145,7 @@ def draft(root: Path, file: str, source_id: str, scope: str, title: str) -> dict
             continue
         text = raw.strip()
         while text:
-            if len(result['evidence']) >= MAX_EXCERPTS:
+            if len(result['evidence']) >= max_excerpts:
                 warnings.append('excerpt_limit_reached')
                 return result
             offset = len(raw.strip()) - len(text)

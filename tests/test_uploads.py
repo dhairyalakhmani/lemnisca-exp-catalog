@@ -11,7 +11,8 @@ from sqlalchemy.orm import Session
 
 from catalog.db import Base, Evidence, Source, UploadJob, Version
 from catalog.ingest import uploads
-from catalog.ingest.publish import clear_intent, lock_source
+from catalog.ingest.publish import withdraw_source
+from catalog.ingest.submit import submit  # Register the intake exception model before fixture bootstrap.
 from catalog.ingest.staging import MIB, MAX_OBJECT, MAX_PARTS, part_size
 
 
@@ -106,7 +107,8 @@ def setup(tmp_path, monkeypatch):
             status = uploads.enqueue(session, root, entry, 'private-test-bucket', staging)
             assert uploads.enqueue(session, root, entry, 'private-test-bucket', staging) == status
         original.unlink()
-        return status.split()[-1]
+        assert status.status == 'queued'
+        return status.job_id
 
     return db, clock, staging, queue
 
@@ -176,6 +178,64 @@ def test_bad_checksum_never_publishes(setup):
     assert uploads.retry_failed(db, job_id)
 
 
+def test_resubmit_recovers_failed_job_with_missing_spool(setup, monkeypatch):
+    from catalog.ingest.submit import submit
+
+    db, clock, staging, _ = setup
+    root = staging.parent / 'incoming'
+    content = b'Run ID|Status|Run Date\nSYN-01|completed|2026-11-15\n'
+    (root / 'register.txt').write_bytes(content)
+    monkeypatch.setenv('CATALOG_STAGING_ROOT', str(staging))
+    monkeypatch.setenv('CATALOG_RUN_REGISTER_COLLECTIONS', '{"registers":"team"}')
+
+    def submit_one():
+        result, = submit(db, root, 'registers', bucket='private-test-bucket')
+        return result
+
+    first = submit_one()
+    assert first['status'] == 'queued'
+    old_id = first['job_id']
+    (staging / old_id).unlink()
+    work = uploads.claim(db, clock.now)
+    assert uploads.finish(db, work, error='FileNotFoundError') == 'failed'
+
+    second = submit_one()
+    new_id = second['job_id']
+    assert new_id != old_id and second['status'] == 'queued'
+    assert second['source_id'] == first['source_id']
+    assert (staging / new_id).read_bytes() == content
+    assert submit_one() == second
+    assert not uploads.retry_failed(db, old_id)
+    assert uploads.run_one(db, FakeS3(), staging) == 'complete'
+    assert submit_one() == {**second, 'status': 'complete'}
+    with Session(db) as session:
+        assert session.get(UploadJob, old_id).state == 'failed'
+        assert session.get(Source, first['source_id']).active is not None
+
+
+def test_document_text_is_indexed_only_after_s3_verification(setup, monkeypatch):
+    from catalog.ingest.submit import submit
+
+    db, _, staging, _ = setup
+    root = staging.parent / 'incoming'
+    (root / 'maintenance.txt').write_text('The lobby lights will be replaced on Tuesday.')
+    monkeypatch.setenv('CATALOG_STAGING_ROOT', str(staging))
+    monkeypatch.setenv('CATALOG_NON_SENSITIVE_DOCUMENT_COLLECTIONS', '{"documents":"team"}')
+    result, = submit(db, root, 'documents', bucket='private-test-bucket')
+    assert result['status'] == 'queued'
+    with Session(db) as session:
+        assert session.get(Source, result['source_id']).active is None
+        assert session.scalars(select(Evidence)).all() == []
+    assert uploads.run_one(db, FakeS3(), staging) == 'complete'
+    with Session(db) as session:
+        source = session.get(Source, result['source_id'])
+        version = session.get(Version, source.active)
+        assert version.attributes['coverage'] == 'automatically_extracted_text'
+        assert version.attributes['version_id'] == 'v1'
+        evidence, = session.scalars(select(Evidence).where(Evidence.version_id == version.id))
+        assert evidence.locator == 'line 1' and 'Tuesday' in evidence.text
+
+
 def test_withdrawal_fences_inflight_worker(setup):
     db, clock, staging, queue = setup
     job_id = queue(b'good')
@@ -185,13 +245,28 @@ def test_withdrawal_fences_inflight_worker(setup):
         session.expunge(job)
     receipt = uploads.verified_object(FakeS3(), job, staging / job_id, uploads.checkpoint(db, work))
     with Session(db) as session, session.begin():
-        source = lock_source(session, 'demo')
-        clear_intent(session, source.id)
-        source.active = None
+        assert withdraw_source(session, 'demo')
     assert uploads.finish(db, work, receipt=receipt) == 'superseded'
     with Session(db) as session:
         assert session.get(Source, 'demo').active is None
         assert session.scalars(select(Evidence)).all() == []
+
+
+def test_spool_preflight_is_read_only_and_paginated(setup):
+    db, _, staging, queue = setup
+    old_id = queue(b'obsolete')
+    job_id = queue(b'current')
+    (staging / old_id).unlink()  # Superseded jobs should not be reported.
+    assert uploads.check_spool(db, staging, limit=1) == dict(checked=1, issues=[], next_cursor=None)
+    (staging / job_id).write_bytes(b'x')
+    result = uploads.check_spool(db, staging)
+    assert result['issues'] == [dict(job_id=job_id, state='queued', reason='size_mismatch')]
+    assert uploads.check_spool(db, staging, after=job_id)['checked'] == 0
+    (staging / job_id).unlink()
+    assert uploads.check_spool(db, staging)['issues'][0]['reason'] == 'missing'
+    with Session(db) as session:
+        job = session.get(UploadJob, job_id)
+        assert job.state == 'queued' and job.attempts == 0
 
 
 def test_part_limits():

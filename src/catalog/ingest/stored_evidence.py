@@ -5,7 +5,7 @@ import re
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from catalog.db import Source, UploadIntent, Version
+from catalog.db import Source, SourceWithdrawal, UploadIntent, Version
 from catalog.ingest.publish import KEY, activate, lock_source
 
 
@@ -53,6 +53,8 @@ def publish_stored(db, s3, entry, *, bucket, owner):
         source = lock_source(session, source_id)
         if source is None or source.scope != scope or source.active != prior:
             raise ValueError('source changed while verifying S3')
+        if session.get(SourceWithdrawal, source_id) is not None:
+            raise ValueError('source is withdrawn')
         if session.get(UploadIntent, source_id) is not None:
             raise ValueError('source has an upload intent; use the existing publication workflow')
         if prior != revision:

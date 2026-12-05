@@ -1,26 +1,25 @@
 """Read-only API for approved evidence; no raw-document or upload routes."""
 from datetime import date
 import json
-from hashlib import sha256
 from time import monotonic
 from contextlib import asynccontextmanager
 import logging
 import os
 import re
-from secrets import compare_digest
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, HTTPException, Query
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select, text
 from sqlalchemy.exc import DBAPIError
-from fastapi.responses import HTMLResponse
-from catalog.ui import PAGE
 from sqlalchemy.orm import Session
 
+from catalog.answers import MAX_PASSAGES, configuration as answer_configuration, validate_selection
+from catalog.auth import Access, build_authorizer
 from catalog.db import Evidence, RunFact, Source, Version, engine, evidence_vector
 from catalog.runs import RUN_ID, lookup_intent
+from catalog.ui import GATEWAY_PAGE, PAGE
 
 
 class Citation(BaseModel):
@@ -35,6 +34,7 @@ class Citation(BaseModel):
 class Question(BaseModel):
     question: str = Field(min_length=1, max_length=500)
     source_id: str | None = Field(default=None, max_length=128)
+    follow_up_run_id: str | None = Field(default=None, pattern=f'^{RUN_ID}$')
 
 
 class VerifiedRunValue(BaseModel):
@@ -49,6 +49,11 @@ class RunReply(BaseModel):
     run_date: VerifiedRunValue
 
 
+class AnswerPassage(BaseModel):
+    quote: str
+    evidence_id: str
+
+
 class SearchReply(BaseModel):
     status: str
     mode: str = 'cited_search'
@@ -56,6 +61,8 @@ class SearchReply(BaseModel):
     citations: list[Citation]
     retried: bool = False
     deep_search_available: bool = False
+    follow_up_run_id: str | None = None
+    answer: list[AnswerPassage] = Field(default_factory=list)
 
 
 class DeepReply(BaseModel):
@@ -81,16 +88,12 @@ ALIASES = {
 def create_app(database=None, credentials=None):
     from catalog.semantic import configuration, fuse, semantic_candidates, similarity_cutoff
 
+    authorize, gateway_enabled = build_authorizer(credentials)
+    page = GATEWAY_PAGE if gateway_enabled else PAGE
     db = database if database is not None else engine()
     encoder, semantic_sources = configuration(db)
+    select_quotes, answer_ids = answer_configuration()
     min_similarity = similarity_cutoff() if encoder is not None else None
-    keys = credentials if credentials is not None else json.loads(os.environ['CATALOG_ACCESS_KEYS'])
-    if not isinstance(keys, dict) or not keys or any(
-        not isinstance(key, str) or len(key) < 24 or not isinstance(scopes, list)
-        or not scopes or any(not isinstance(scope, str) or not scope for scope in scopes)
-        for key, scopes in keys.items()
-    ):
-        raise ValueError('Configure tokens of at least 24 characters and explicit scope lists')
     from catalog.deep_search import DeepSearch
 
     @asynccontextmanager
@@ -102,17 +105,11 @@ def create_app(database=None, credentials=None):
             app.state.deep.close()
 
     app = FastAPI(title='Experiment Catalog', version='0.1.0', lifespan=lifespan)
-    bearer = HTTPBearer(auto_error=False)
 
-    def authorize(auth: HTTPAuthorizationCredentials | None = Depends(bearer)) -> list[str]:
-        if auth:
-            supplied = auth.credentials.encode()
-            for key, scopes in keys.items():
-                if compare_digest(supplied, key.encode()):
-                    return scopes
-        raise HTTPException(401, 'Valid catalog credential required', headers={'WWW-Authenticate': 'Bearer'})
+    def authorized_scopes(access: Access = Depends(authorize)) -> tuple[str, ...]:
+        return access.scopes
 
-    def visible(scopes: list[str]):
+    def visible(scopes: tuple[str, ...]):
         return (select(Evidence, Version.title, Source.id).join(Version, Evidence.version_id == Version.id)
                 .join(Source, Version.source_id == Source.id)
                 .where(Source.scope.in_(scopes), Source.active == Version.id))
@@ -159,7 +156,7 @@ def create_app(database=None, credentials=None):
             stmt = stmt.where(False)
         return stmt.order_by(Evidence.id)
 
-    def lookup(query: str, scopes: list[str], source_id: str | None, limit: int) -> SearchReply:
+    def lookup(query: str, scopes: tuple[str, ...], source_id: str | None, limit: int) -> SearchReply:
         terms = [term for term in terms_for(query) if term not in STOP_WORDS]
         if not terms:
             return SearchReply(status='insufficient_evidence', message='Enter a specific search term.', citations=[])
@@ -241,45 +238,50 @@ def create_app(database=None, credentials=None):
             ids = fuse(lexical[:depth], semantic[:depth])
             return ids[:8], vector_unavailable or max(len(lexical), len(semantic)) > depth or len(ids) > 8
 
-    def job_owner(auth: HTTPAuthorizationCredentials = Depends(bearer),
-                  scopes: list[str] = Depends(authorize)):
-        return sha256(auth.credentials.encode()).digest(), scopes
+    def run_question_intent(question: Question):
+        phrase = question.question.strip().casefold().rstrip('?.').strip()
+        follow_ups = {'and the date': 'run_date', 'what about the date': 'run_date',
+                      'when was it conducted': 'run_date', 'and the status': 'status',
+                      'what about the status': 'status'}
+        if phrase in follow_ups:
+            return (question.follow_up_run_id.upper() if question.follow_up_run_id else None,
+                    follow_ups[phrase])
+        return lookup_intent(question.question)
 
     @app.post('/api/v1/deep-searches', status_code=202, response_model=DeepReply)
-    def start_deep_search(question: Question, identity=Depends(job_owner)):
-        owner, scopes = identity
+    def start_deep_search(question: Question, access: Access = Depends(authorize)):
         if not deep_sources:
             raise HTTPException(404, 'Deep search is not enabled')
-        if not broaden(terms_for(question.question)) or lookup_intent(question.question):
+        if not broaden(terms_for(question.question)) or run_question_intent(question):
             raise HTTPException(422, 'Deep search requires an open-ended search question')
-        key = app.state.deep.start(owner, question.source_id, lambda job: deep_candidates(job, question, scopes))
+        key = app.state.deep.start(access.owner, question.source_id,
+                                   lambda job: deep_candidates(job, question, access.scopes))
         if key is None:
             raise HTTPException(429, 'Deep search capacity reached; try again later')
         return DeepReply(id=key, state='queued', source_id=question.source_id, citations=[], scope_limited=False)
 
-    def deep_reply(key, identity, cancel=False):
-        owner, scopes = identity
-        snapshot = app.state.deep.access(key, owner, cancel=cancel)
+    def deep_reply(key, access: Access, cancel=False):
+        snapshot = app.state.deep.access(key, access.owner, cancel=cancel)
         if snapshot is None:
             raise HTTPException(404, 'Deep search not available')
         state, source_id, ids, limited = snapshot
         citations = []
         if ids:
             with Session(db) as session:
-                stmt = search_base(scopes, source_id, recovery=True).where(Evidence.id.in_(ids))
+                stmt = search_base(access.scopes, source_id, recovery=True).where(Evidence.id.in_(ids))
                 rows = {row[0].id: row for row in session.execute(stmt)}
                 citations = [evidence_record(rows[key]) for key in ids if key in rows]
         return DeepReply(id=key, state=state, source_id=source_id, citations=citations, scope_limited=limited)
 
     @app.get('/api/v1/deep-searches/{key}', response_model=DeepReply)
-    def deep_status(key: str, identity=Depends(job_owner)):
-        return deep_reply(key, identity)
+    def deep_status(key: str, access: Access = Depends(authorize)):
+        return deep_reply(key, access)
 
     @app.delete('/api/v1/deep-searches/{key}', response_model=DeepReply)
-    def cancel_deep(key: str, identity=Depends(job_owner)):
-        return deep_reply(key, identity, cancel=True)
+    def cancel_deep(key: str, access: Access = Depends(authorize)):
+        return deep_reply(key, access, cancel=True)
 
-    def verified_run(run_id: str, scopes: list[str], source_id: str | None = None) -> RunReply:
+    def verified_run(run_id: str, scopes: tuple[str, ...], source_id: str | None = None) -> RunReply:
         # The run ID is the leading key of run_facts. No text matching is involved.
         stmt = (visible(scopes).add_columns(RunFact.kind, RunFact.status, RunFact.run_date)
                 .join(RunFact, RunFact.evidence_id == Evidence.id)
@@ -307,7 +309,7 @@ def create_app(database=None, credentials=None):
                         run_date=summarize(found['run_date']))
 
     @app.get('/api/v1/runs/{run_id}', response_model=RunReply)
-    def run_details(run_id: str, scopes: list[str] = Depends(authorize)):
+    def run_details(run_id: str, scopes: tuple[str, ...] = Depends(authorized_scopes)):
         if not re.fullmatch(RUN_ID, run_id):
             raise HTTPException(422, 'Invalid run ID')
         result = verified_run(run_id.upper(), scopes)
@@ -317,19 +319,22 @@ def create_app(database=None, credentials=None):
 
     @app.get('/', response_class=HTMLResponse, include_in_schema=False)
     def index():
-        return PAGE
+        return page
 
     @app.get('/api/v1/search', response_model=SearchReply)
     def search(q: Annotated[str, Query(min_length=1, max_length=500)],
                limit: Annotated[int, Query(ge=1, le=8)] = 5,
                source_id: Annotated[str | None, Query(max_length=128)] = None,
-               scopes: list[str] = Depends(authorize)):
+               scopes: tuple[str, ...] = Depends(authorized_scopes)):
         return lookup(q, scopes, source_id, limit)
 
     @app.post('/api/v1/chat', response_model=SearchReply)
-    def chat(question: Question, scopes: list[str] = Depends(authorize)):
-        if intent := lookup_intent(question.question):
+    def chat(question: Question, scopes: tuple[str, ...] = Depends(authorized_scopes)):
+        if intent := run_question_intent(question):
             run_id, kind = intent
+            if run_id is None:
+                return SearchReply(status='unknown', mode='verified_run_lookup',
+                                   message='Which run are you asking about?', citations=[])
             result = verified_run(run_id, scopes, question.source_id)
             field = result.status if kind == 'status' else result.run_date
             label = 'status' if kind == 'status' else 'run date'
@@ -341,11 +346,42 @@ def create_app(database=None, credentials=None):
             else:
                 message = f'No verified {label} is available for {run_id}.'
             return SearchReply(status=field.status, mode='verified_run_lookup', message=message,
-                               citations=field.citations)
-        return lookup(question.question, scopes, question.source_id, 5)
+                               citations=field.citations,
+                               follow_up_run_id=run_id if field.citations else None)
+        result = lookup(question.question, scopes, question.source_id, 5)
+        if select_quotes is None or not result.citations:
+            return result
+        candidates = [citation for citation in result.citations if citation.id in answer_ids][:MAX_PASSAGES]
+        if not candidates:
+            return result
+        excerpts = [citation.excerpt for citation in candidates]
+        selection = validate_selection(select_quotes(question.question, excerpts), excerpts)
+        # Even an uncited candidate may have influenced the selected passages.
+        # If any input changed, discard the whole answer rather than pruning it.
+        with Session(db) as session:
+            stmt = search_base(scopes, question.source_id).where(
+                Evidence.id.in_([citation.id for citation in result.citations]))
+            current = {row[0].id: evidence_record(row) for row in session.execute(stmt)}
+        if any(current.get(citation.id) != citation for citation in candidates):
+            selection = []
+        options = dict(mode='extractive_answer', retried=result.retried,
+                       deep_search_available=result.deep_search_available)
+        if selection is None:
+            return SearchReply(status='matches' if current else 'insufficient_evidence',
+                               message='Cited answers are temporarily unavailable.',
+                               citations=[c for c in result.citations if current.get(c.id) == c], **options)
+        if not selection:
+            return SearchReply(status='insufficient_evidence',
+                               message='The retrieved evidence did not support a cited answer.',
+                               citations=[], **options)
+        passages = [AnswerPassage(quote=item.quote, evidence_id=candidates[item.ref - 1].id)
+                    for item in selection]
+        cited_ids = dict.fromkeys(item.evidence_id for item in passages)
+        return SearchReply(status='answered', message='Answer from approved excerpts:',
+                           answer=passages, citations=[current[key] for key in cited_ids], **options)
 
     @app.get('/api/v1/evidence/{evidence_id}', response_model=Citation)
-    def evidence(evidence_id: str, scopes: list[str] = Depends(authorize)):
+    def evidence(evidence_id: str, scopes: tuple[str, ...] = Depends(authorized_scopes)):
         with Session(db) as session:
             row = session.execute(visible(scopes).where(Evidence.id == evidence_id)).one_or_none()
             if row is None:

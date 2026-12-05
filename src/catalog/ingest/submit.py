@@ -11,6 +11,7 @@ from zipfile import BadZipFile, ZipFile
 
 from sqlalchemy.orm import Session
 
+from catalog.ingest.exceptions import record_exception, resolve_exception, validate_collection
 from catalog.ingest.inventory import scan_tree
 from catalog.ingest.publish import KEY, digest, publish, read_bounded
 from catalog.ingest.register_documents import docx_register, pdf_register
@@ -53,7 +54,20 @@ def spreadsheet(data):
         book.close()
 
 
-REGISTER_ADAPTERS = {'.xlsx': spreadsheet, '.pdf': pdf_register, '.docx': docx_register}
+def text_register(data):
+    """Read UTF-8 Run ID|Status|Run Date registers, without quoting or continuations."""
+    for number, line in enumerate(io.StringIO(data.decode('utf-8-sig'), newline=None), 1):
+        line = line.strip(' \t\n')
+        if not line:
+            yield f'TXT line {number}', ()  # Preserve line numbers and count toward the row limit.
+            continue
+        cells = tuple(cell.strip(' \t') for cell in line.split('|'))
+        if not any(cells):
+            raise ValueError('empty pipe-delimited row')
+        yield f'TXT line {number}', cells
+
+
+REGISTER_ADAPTERS = {'.xlsx': spreadsheet, '.pdf': pdf_register, '.docx': docx_register, '.txt': text_register}
 REGISTER_TYPES = {'.csv', *REGISTER_ADAPTERS}
 
 
@@ -110,34 +124,71 @@ def register_approval(root, path, collection, scope):
             'evidence': evidence, 'run_facts': facts}
 
 
+def _exception_outcome(db, collection, relative, status, reason):
+    with Session(db) as session, session.begin():
+        key = record_exception(session, collection, relative, reason)
+    return {'file': relative, 'status': status, 'reason': reason, 'exception_id': key}
+
+
 def submit(db, root, collection, *, storage=None, bucket=None):
-    """Report nested intake outcomes without changing eligibility for publication."""
-    scope = collection_scope(collection)
+    """Index eligible documents or strict registers according to the collection policy."""
+    from catalog.ingest.draft import ADAPTERS, draft
+
+    validate_collection(collection)
+    documents = json.loads(os.environ.get('CATALOG_NON_SENSITIVE_DOCUMENT_COLLECTIONS', '{}'))
+    if not isinstance(documents, dict):
+        raise ValueError('document collections must map collection names to scopes')
+    document_mode = collection in documents
+    scope = documents[collection] if document_mode else collection_scope(collection)
+    if not isinstance(scope, str) or not KEY.fullmatch(scope):
+        raise ValueError('invalid document collection scope')
     for item in scan_tree(root):
-        row = {'file': item['path']}
+        relative = item['path']
         if item['status'] != 'regular':
-            status = 'skipped_nonregular' if item['status'] == 'skipped' else item['status']
-            yield {**row, 'status': status, 'reason': item['reason']}
+            skipped = item['status'] == 'skipped'
+            yield _exception_outcome(db, collection, relative,
+                                     'skipped_nonregular' if skipped else 'failed',
+                                     item['reason'] if skipped else 'scan_failed')
             continue
-        path = root / item['path']
+        path = root / relative
+        if path.suffix.lower() == '.crdownload':
+            yield {'file': relative, 'status': 'incomplete'}
+            continue
+        if path.suffix.lower() not in (ADAPTERS if document_mode else REGISTER_TYPES):
+            yield _exception_outcome(db, collection, relative, 'needs_review', 'unsupported_register_format')
+            continue
         try:
-            if path.suffix.lower() == '.crdownload':
-                yield {**row, 'status': 'incomplete'}
-                continue
-            if path.suffix.lower() not in REGISTER_TYPES:
-                yield {**row, 'status': 'needs_review', 'reason': 'unsupported_register_format'}
-                continue
-            approval = register_approval(root, path, collection, scope)
-        except (ValueError, OSError, ImportError, BadZipFile, csv.Error, KeyError, ParseError) as error:
-            yield {**row, 'status': 'needs_review', 'reason': type(error).__name__}
+            if document_mode:
+                identity = digest(json.dumps([collection, relative], ensure_ascii=False).encode())
+                approval = draft(root, relative, f'auto-{identity}', scope, path.name[:300], max_excerpts=1000)
+                if not approval['evidence']:
+                    raise ValueError('document has no extractable evidence')
+                coverage = approval.pop('draft_warnings')
+                approval['extraction_warnings'] = coverage
+                approval['approved'] = True
+            else:
+                approval = register_approval(root, path, collection, scope)
+                coverage = []
+        except (ValueError, OSError, ImportError, BadZipFile, csv.Error, KeyError, ParseError):
+            yield _exception_outcome(db, collection, relative, 'needs_review', 'register_requires_review')
             continue
         try:
             with Session(db) as session, session.begin():
                 if bucket:
                     from catalog.ingest.uploads import enqueue
-                    outcome = enqueue(session, root, approval, bucket)
+                    queued = enqueue(session, root, approval, bucket)
+                    outcome = {'status': queued.status, 'job_id': queued.job_id}
+                    accepted = queued.job_id is not None
                 else:
-                    outcome = publish(session, root, storage, approval)
-            yield {**row, 'source_id': approval['id'], 'status': outcome}
-        except (OSError, ValueError) as error:
-            yield {**row, 'status': 'failed', 'reason': type(error).__name__}
+                    outcome = {'status': publish(session, root, storage, approval)}
+                    accepted = outcome['status'] in ('published', 'unchanged')
+                if accepted:
+                    resolve_exception(session, collection, relative)
+        except (OSError, ValueError):
+            yield _exception_outcome(db, collection, relative, 'failed', 'handoff_failed')
+            continue
+        if not accepted and outcome['status'] != 'withdrawn':
+            yield _exception_outcome(db, collection, relative, 'failed', 'handoff_failed')
+        else:
+            yield {'file': relative, 'source_id': approval['id'], **outcome,
+                   **({'extraction_warnings': coverage} if document_mode else {})}
