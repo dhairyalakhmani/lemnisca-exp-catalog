@@ -28,8 +28,7 @@ Invoke-RestMethod 'http://127.0.0.1:8000/api/v1/search?q=instrument' -Headers @{
 
 The operator manifest explicitly names each approved excerpt and locator. Publication writes original bytes under a content-derived key in the private store; only approved excerpts are indexed or returned. `catalog-import withdraw DEMO-01` removes the active source from search and blocks citation resolution. Keep input and object storage roots separate. If using PostgreSQL, set `CATALOG_DATABASE_URL` to a `postgresql+psycopg://` connection URL; `init-db` creates the full-text index on PostgreSQL. Live PostgreSQL has not been verified here. SQLite is a local fallback with substring matching, not an equivalent retrieval benchmark.
 
-Run `catalog-import inventory <folder>` to recursively list files with root-relative paths and inspect ZIP member listings without extracting or publishing them. Links and reparse points are skipped. Unreadable directories and other failures are reported in the JSON lines, and any failed entry makes the command exit nonzero. No database or AWS access is needed. `recognized_format` means the extension matched a known format; it does not imply extraction, approval, or a review queue. The `submit` command still checks top-level files only.
-
+Run `catalog-import inventory <folder>` to recursively list files with root-relative paths and inspect ZIP member listings without extracting or publishing them. Links and reparse points are skipped. Unreadable directories and other failures are reported in the JSON lines, and any failed entry makes the command exit nonzero. No database or AWS access is needed. `recognized_format` means the extension matched a known format; it does not imply extraction, approval, or a review queue.
 ## File responsibilities
 
 | File | Responsibility |
@@ -68,7 +67,7 @@ $env:CATALOG_RUN_REGISTER_COLLECTIONS = '{"registers":"demo"}'
 
 The operator supplies only the folder and collection. Intake assigns source IDs and titles, validates the rows, creates citations and run facts, and publishes through the existing pipeline. Add `--s3` to use the configured S3 worker; `queued` means not yet searchable. Repeated submissions under the same collection and relative filename reuse the source identity. Renames create new sources; removing a file from the folder does not withdraw an already published source.
 
-Intake scans top-level files and accepts up to 500 data rows and 4 MiB per file. Install `.[extract]` for the XLSX, PDF, and DOCX adapters. All four formats require the same three headers in order:
+Intake scans the folder recursively and reports root-relative paths. It skips links and reparse points, reports unreadable paths as failures, and does not extract ZIP archives. It accepts up to 500 data rows and 4 MiB per file. Install `.[extract]` for the XLSX, PDF, and DOCX adapters. All four formats require the same three headers in order:
 
 | Format | Supported layout | Citation example |
 |---|---|---|

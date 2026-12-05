@@ -46,10 +46,10 @@ def classification(suffix: str) -> str:
     return 'unparsed'
 
 
-def inventory(root: Path):
-    """Yield metadata only; recognized_format does not imply extraction support."""
+def scan_tree(root: Path):
+    """Yield regular-file metadata and traversal outcomes without opening files."""
     if not root.is_dir() or reparse(root):
-        raise ValueError('inventory root must be a regular directory')
+        raise ValueError('input root must be a regular directory')
     errors = []
     for folder, directories, files in root.walk(follow_symlinks=False, on_error=errors.append):
         descend = []
@@ -77,15 +77,26 @@ def inventory(root: Path):
                 if not stat.S_ISREG(info.st_mode):
                     yield {**row, 'status': 'skipped', 'reason': 'not_regular_file'}
                     continue
-                row['bytes'] = info.st_size
-                if path.suffix.lower() == '.zip':
-                    row.update(status='container', members=archive_members(path))
-                else:
-                    row['status'] = classification(path.suffix)
-            except (OSError, ValueError, BadZipFile) as error:
+                row.update(bytes=info.st_size, status='regular')
+            except OSError as error:
                 row.update(status='failed', reason=type(error).__name__)
             yield row
     for error in errors:
         path = Path(error.filename) if error.filename else root
         relative = path.relative_to(root).as_posix() if path.is_relative_to(root) else '.'
         yield {'path': relative, 'status': 'failed', 'reason': type(error).__name__}
+
+
+def inventory(root: Path):
+    """Yield metadata only; recognized_format does not imply extraction support."""
+    for row in scan_tree(root):
+        if row['status'] == 'regular':
+            path = root / row['path']
+            try:
+                if path.suffix.lower() == '.zip':
+                    row.update(status='container', members=archive_members(path))
+                else:
+                    row['status'] = classification(path.suffix)
+            except (OSError, ValueError, BadZipFile) as error:
+                row.update(status='failed', reason=type(error).__name__)
+        yield row

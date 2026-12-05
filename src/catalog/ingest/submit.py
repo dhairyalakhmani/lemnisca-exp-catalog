@@ -11,7 +11,7 @@ from zipfile import BadZipFile, ZipFile
 
 from sqlalchemy.orm import Session
 
-from catalog.ingest.inventory import reparse
+from catalog.ingest.inventory import scan_tree
 from catalog.ingest.publish import KEY, digest, publish, read_bounded
 from catalog.ingest.register_documents import docx_register, pdf_register
 from catalog.runs import RUN_ID, STATUSES
@@ -111,16 +111,16 @@ def register_approval(root, path, collection, scope):
 
 
 def submit(db, root, collection, *, storage=None, bucket=None):
-    """Yield one intake outcome per top-level file; exceptional inputs are not published."""
+    """Report nested intake outcomes without changing eligibility for publication."""
     scope = collection_scope(collection)
-    if not root.is_dir() or reparse(root):
-        raise ValueError('input must be a regular directory')
-    for path in sorted(root.iterdir()):
-        row = {'file': path.name}
+    for item in scan_tree(root):
+        row = {'file': item['path']}
+        if item['status'] != 'regular':
+            status = 'skipped_nonregular' if item['status'] == 'skipped' else item['status']
+            yield {**row, 'status': status, 'reason': item['reason']}
+            continue
+        path = root / item['path']
         try:
-            if reparse(path) or not path.is_file():
-                yield {**row, 'status': 'skipped_nonregular'}
-                continue
             if path.suffix.lower() == '.crdownload':
                 yield {**row, 'status': 'incomplete'}
                 continue

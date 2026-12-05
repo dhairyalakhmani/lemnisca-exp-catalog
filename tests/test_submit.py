@@ -13,6 +13,9 @@ def test_folder_submit(tmp_path, monkeypatch):
     root = tmp_path / 'incoming'
     root.mkdir()
     (root / 'register.csv').write_text('Run ID,Status,Run Date\nR-17,Complete,2026-11-15\n')
+    nested = root / 'week 1' / 'day 2'
+    nested.mkdir(parents=True)
+    (nested / 'register.csv').write_text('Run ID,Status,Run Date\nR-19,Complete,2026-11-16\n')
     (root / 'invalid.csv').write_text('Run ID,Status,Run Date,Notes\nR-18,Complete,2026-11-15,Private\n')
     (root / 'report.pdf').write_bytes(b'not parsed')
     (root / 'pending.crdownload').touch()
@@ -21,10 +24,13 @@ def test_folder_submit(tmp_path, monkeypatch):
     storage = tmp_path / 'storage'
     with pytest.raises(ValueError, match='not enabled'):
         list(submit(db, root, 'other', storage=storage))
-    first = {row['file']: row['status'] for row in submit(db, root, 'registers', storage=storage)}
-    assert first == {'register.csv': 'published', 'invalid.csv': 'needs_review',
-                     'report.pdf': 'needs_review', 'pending.crdownload': 'incomplete'}
-    assert len(list(storage.iterdir())) == 1
+    rows = {row['file']: row for row in submit(db, root, 'registers', storage=storage)}
+    assert {name: row['status'] for name, row in rows.items()} == {
+        'register.csv': 'published', 'week 1/day 2/register.csv': 'published',
+        'invalid.csv': 'needs_review', 'report.pdf': 'needs_review', 'pending.crdownload': 'incomplete',
+    }
+    assert rows['register.csv']['source_id'] != rows['week 1/day 2/register.csv']['source_id']
+    assert len(list(storage.iterdir())) == 2
     assert any(row['status'] == 'unchanged' for row in submit(db, root, 'registers', storage=storage))
     token = 'a' * 32
     with TestClient(create_app(db, {token: ['ops']})) as client:
@@ -33,6 +39,7 @@ def test_folder_submit(tmp_path, monkeypatch):
         assert result['status']['value'] == 'completed'
         assert result['run_date']['value'] == '2026-11-15'
         assert result['status']['citations'][0]['locator'] == 'CSV record 2'
+        assert client.get('/api/v1/runs/R-19', headers=headers).json()['run_date']['value'] == '2026-11-16'
         assert client.get('/api/v1/runs/R-18', headers=headers).status_code == 404
 
 
