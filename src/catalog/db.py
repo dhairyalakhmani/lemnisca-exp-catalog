@@ -1,6 +1,8 @@
 """Define the source, version, and evidence tables and the PostgreSQL search index."""
 
-from sqlalchemy import ForeignKey, String, Text, JSON, UniqueConstraint, Index, BigInteger, Integer, Float, create_engine, func, text
+from datetime import date
+
+from sqlalchemy import CheckConstraint, Date, ForeignKey, String, Text, JSON, UniqueConstraint, Index, BigInteger, Integer, Float, create_engine, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 import os
@@ -62,6 +64,21 @@ class UploadIntent(Base):
     __tablename__ = 'upload_intents'
     source_id: Mapped[str] = mapped_column(ForeignKey('sources.id'), primary_key=True)
     job_id: Mapped[str] = mapped_column(ForeignKey('upload_jobs.id'))
+
+
+class RunFact(Base):
+    """Operator-verified run metadata backed by one approved evidence row."""
+
+    __tablename__ = 'run_facts'
+    run_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    evidence_id: Mapped[str] = mapped_column(ForeignKey('evidence.id'), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(8), primary_key=True)
+    status: Mapped[str | None] = mapped_column(String(20))
+    run_date: Mapped[date | None] = mapped_column(Date)
+    __table_args__ = (CheckConstraint(
+        "(kind = 'status' AND status IS NOT NULL AND run_date IS NULL) OR "
+        "(kind = 'run_date' AND status IS NULL AND run_date IS NOT NULL)",
+        name='ck_run_fact_value'),)
 
 
 def evidence_vector():

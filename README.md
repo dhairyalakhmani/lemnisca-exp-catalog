@@ -37,6 +37,9 @@ Run `catalog-import inventory <folder>` to list files and ZIP members without ex
 | `src/catalog/db.py` | Defines records, database connection, and the PostgreSQL lexical index. |
 | `src/catalog/ingest/inventory.py` | Lists files and ZIP members without extracting or publishing them. |
 | `src/catalog/ingest/publish.py` | Implements the operator CLI, manifest validation, and activation of reviewed evidence. |
+| `src/catalog/ingest/draft.py` | Proposes unpublished excerpts and locators from selected files. |
+| `src/catalog/ingest/staging.py` | Streams originals into durable private staging before multipart upload. |
+| `tests/test_draft.py` | Tests draft locators, approval and publication, and rejection of changed originals. |
 | `src/catalog/ingest/uploads.py` | Queues originals, verifies S3 uploads, and recovers interrupted jobs. |
 | `src/catalog/api.py` | Enforces access scopes and serves approved search results and citations. |
 | `src/catalog/ui.py` | Provides the small browser client for those same API routes. |
@@ -48,9 +51,91 @@ Run `catalog-import inventory <folder>` to list files and ZIP members without ex
 | `pyproject.toml` | Declares packaging, dependencies, CLI entry point, and test settings. |
 | `.gitignore` | Excludes generated outputs, private local objects, and local settings. |
 
+## Upload-only intake for administrative run registers
+
+Configure `CATALOG_RUN_REGISTER_COLLECTIONS` on the operator host as a JSON mapping from collection names to access scopes. Enable it only for authorized, non-sensitive administrative run registers; the collection setting is a trust boundary, not a content classifier. Keep the input and private storage directories separate. For example, put this synthetic CSV in an otherwise empty intake directory:
+
+```csv
+Run ID,Status,Run Date
+R-17,Complete,2026-11-15
+```
+
+```powershell
+$env:CATALOG_RUN_REGISTER_COLLECTIONS = '{"registers":"demo"}'
+.venv\Scripts\catalog-import init-db
+.venv\Scripts\catalog-import submit .local\registers --collection registers
+```
+
+The operator supplies only the folder and collection. Intake assigns source IDs and titles, validates the rows, creates citations and run facts, and publishes through the existing pipeline. Add `--s3` to use the configured S3 worker; `queued` means not yet searchable. Repeated submissions under the same collection and relative filename reuse the source identity. Renames create new sources; removing a file from the folder does not withdraw an already published source.
+
+Intake scans top-level files and accepts up to 500 data rows and 4 MiB per file. Install `.[extract]` for the XLSX, PDF, and DOCX adapters. All four formats require the same three headers in order:
+
+| Format | Supported layout | Citation example |
+|---|---|---|
+| CSV | Three columns with the headers above | `CSV record 2` |
+| XLSX | One visible worksheet, no formulas | `'Status'!A2:C2` |
+| PDF | Unencrypted text PDF, at most 30 pages. Each page starts with `Run ID \| Status \| Run Date`, followed by one pipe-delimited row per extracted line. | `page 1, extracted text line 2` |
+| DOCX | One plain-text table with exactly three cells per row; no merged cells or other body content beyond empty paragraphs and section properties. | `DOCX table 1, row 2` |
+
+Scans, free-form reports, ambiguous layouts, invalid rows, and unsupported formats are reported as `needs_review` and are not stored or published by this command. Incomplete downloads are skipped. Results are printed as JSON lines; an item needing review or failing sets a nonzero exit code, without preventing other eligible items in the batch from publishing. There is no HTTP upload endpoint or persistent review queue. Do not use this command to automatically publish the general experiment archive.
+
 ## Where evidence comes from today
 
-`examples/approved.json` contains a human-written `evidence` list with text and locators. `examples/incoming/log.txt` is the original. The importer reads the original as bytes for storage and checksumming; it neither extracts the excerpt from that file nor verifies the locator. The operator is responsible for checking both against the exact original before approving the manifest. `activate()` in `src/catalog/ingest/publish.py` writes the manifest excerpts to the evidence table and associates them with the source version. Search reads those rows, not the original object. Archive inventory does not extract evidence either. Format-specific parsers that propose excerpts and locators for approval are a separate milestone.
+`examples/approved.json` is still a hand-written example manifest. To generate an **unapproved** manifest from the synthetic original instead:
+
+```powershell
+.venv\Scripts\python -m pip install -e '.[test,extract]'
+New-Item -ItemType Directory -Force .local | Out-Null
+.venv\Scripts\catalog-import draft examples\incoming log.txt --id DEMO-01 --scope demo --title 'Synthetic equipment log' --output .local\draft.json
+```
+
+The draft command requires no database or AWS access. Keep its output private. Review warnings and check the excerpt text and locations against the original, remove any evidence or original not approved for the intended storage and audience, then set `approved` to `true` only for eligible content. Publish the reviewed manifest using the same `publish` command from the demo (or `publish --s3`). Keep `source_sha256` unchanged: both publication paths reject a modified original. Legacy manual manifests without a checksum still work but do not benefit from that check. The checksum binds file bytes, not the correctness of the reviewer’s edits. The database receives only the published excerpts; publication does not run extraction itself.
+
+Supported draft inputs are TXT (line), CSV (logical record), PDF (text layer, page), and XLSX (visible sheet and cell range for cached values). These are bounded excerpts, not exhaustive extraction. The 20 MiB draft input cap is separate from the S3 upload limit. PDF scans, spreadsheet charts/images and formula evaluation, DOCX, JPEG, MP4, HTML, and archive member extraction are not supported by this command. Use only selected, authorized non-sensitive files; do not batch-draft the company archive.
+
+## Verified run lookup
+
+Run `catalog-import init-db` on an existing catalog before serving requests with this version. It creates the new `run_facts` table without changing existing rows or backfilling facts.
+
+During draft review, optionally add `run_facts` to the manifest entry. A reviewer must verify that each cited excerpt supports its value for that exact run. Keep the generated `source_sha256` and use locators that remain in the approved `evidence` list. The importer validates the shape and citation link; it does not infer facts or verify their interpretation.
+
+```json
+"run_facts": [
+  {"run_id": "R-17", "kind": "status", "value": "completed", "locator": "line 1"},
+  {"run_id": "R-17", "kind": "run_date", "value": "2026-11-15", "locator": "line 2"}
+]
+```
+
+Run IDs are matched exactly, ignoring ASCII letter case. Status must be one of `planned`, `in_progress`, `completed`, `stopped`, `failed`, or `cancelled`. Dates use `YYYY-MM-DD` and refer to the date of the run, not when the report was written. Local publication and the S3 worker insert facts together with their cited evidence when activating a revision.
+
+- `GET /api/v1/runs/R-17` returns status and run date independently, with a citation for each verified value. A field can be `verified`, `unknown`, or `conflict`; if neither field has visible facts, the API returns 404. Conflicts return two representative citations without choosing a value.
+- `POST /api/v1/chat` recognizes explicit questions such as `What is the status of R-17?` and `When did R-17 take place?` and uses exact lookup, not full-text search. Other questions still use cited search. Facts from withdrawn, inactive, or unauthorized sources do not participate.
+
+## Hybrid search for open-ended questions
+
+With hybrid search enabled, `/api/v1/search` and open-ended `/api/v1/chat` combine two shortlists: PostgreSQL full-text matches and cosine-similarity matches from a pgvector HNSW index. Reciprocal rank fusion deduplicates and ranks the combined candidates; the API returns only the requested number of cited excerpts. A paraphrase can match through the vector path even with no keyword hit. These are search results, not generated answers. Exact verified run lookups are unchanged.
+
+Enable this only for explicitly reviewed, non-sensitive sources. Hybrid evidence search is limited to that allowlist, including keyword fallback; an allowlisted source still must be in the caller's access scope and on its active version. Use a trusted local copy of a 384-dimensional symmetric Sentence Transformers model (for example, `all-MiniLM-L6-v2`). The app does not download a model or send queries or excerpts to a model service.
+
+```powershell
+.venv\Scripts\python -m pip install -e '.[semantic]'
+# After init-db, on PostgreSQL with the pgvector extension available:
+.venv\Scripts\catalog-import init-semantic
+$env:CATALOG_EMBEDDING_MODEL_DIR = 'C:\models\approved-embedding-model'
+$env:CATALOG_EMBEDDING_REVISION = 'approved-model-v1'
+$env:CATALOG_SEMANTIC_SOURCES = '["DEMO-01"]'
+.venv\Scripts\catalog-import index-semantic --batch-size 32
+```
+
+Repeat `index-semantic` until it reports zero, and run it again after publication to pick up new excerpts. Use a new revision identifier when model weights or configuration change and backfill before switching the API. Unindexed eligible excerpts can still match by keyword. SQLite and deployments without an embedding model keep the original keyword path. If vector retrieval fails at runtime, the API reports `cited_search` rather than `hybrid_search`. Set `CATALOG_MIN_SEMANTIC_SIMILARITY` to a calibrated cosine similarity in `(0, 1]` (default `0.35`) before starting the API. Both regular and deep vector search apply it before rank fusion. Benchmark recall and the cutoff on approved queries before enabling in production; approximate search with selective permission filters can miss relevant results.
+
+## Search retry and opt-in deep search
+
+Set `CATALOG_DEEP_SEARCH_SOURCES` to a JSON array of explicitly approved, non-sensitive source IDs (for example, `["DEMO-01"]`) before starting the API. An empty or unset list disables recovery. If hybrid search is enabled, recovery uses the intersection with its source allowlist. Access scopes, active versions, and any explicit `source_id` still apply.
+
+- **Automatic retry:** When normal search returns fewer than two excerpts (or zero when the limit is one), the API can make one bounded keyword pass with administrative aliases, such as `downtime` → `offline`, `unavailable`, or `outage`. `retried` says whether that pass ran. Match count is a heuristic, not a confidence score. Verified run lookups don't use this path.
+- **Deep search:** When results are still sparse, the browser offers **Search deeper**. API clients can opt in with `POST /api/v1/deep-searches` using the same body as `/api/v1/chat`, then poll `GET /api/v1/deep-searches/{id}` or cancel with `DELETE` on that URL. The job considers up to 128 candidates per ranking list and returns up to eight citations. It does not scan raw S3 files or generate an answer. Citation visibility is checked again when results are fetched.
+- **Operational limits:** The prototype keeps jobs in memory, with two worker threads, one active job per token, a 30-second cooperative budget, and a short expiry for results. Cancellation discards job results; it does not instantly interrupt an in-flight query or model call. Run one API process for this feature: jobs are not shared among replicas and do not survive restarts. A missing result does not establish absence.
 
 ## S3 upload worker
 
@@ -71,7 +156,7 @@ Use the local commands above for an offline demo. For S3, set `CATALOG_DATABASE_
 - **Recovery and visibility:** A worker claims an expiring lease. Transient failures retry with backoff and jitter; abandoned leases can be reclaimed. Only the latest source intent and current lease can activate evidence. The catalog update and job completion commit together; a failed upload leaves the prior active revision intact. Run the worker under a process supervisor. No raw-file serving is enabled.
 - **Operational limits:** Configure S3 `AbortIncompleteMultipartUpload` lifecycle cleanup with a window longer than your retry and recovery window. A crash between S3 initiating an upload and the job saving its ID can leave an incomplete upload for this rule to clean up. A crash can also leave a staging file or a completed but unreferenced object; reconcile these separately with a grace period and an active-job check. Failed jobs retain their staging files for retry. Do not expire published versions blindly. Test live AWS IAM/KMS, PostgreSQL concurrency, and restore of exact S3 references before using real data.
 
-Also not implemented: format-specific extraction, review queue, managed schema migrations, semantic search, validated observation queries, persistent chat, model synthesis, opt-in deep search, and production identity integration.
+Also not implemented: extraction beyond the adapters above, review queue, managed schema migrations, validated observation queries, persistent chat, model synthesis, durable multi-process deep search, and production identity integration.
 
 ```powershell
 .venv\Scripts\python -m pytest -q
